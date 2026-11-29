@@ -310,6 +310,9 @@ VARIANTS+=("37-on-lossless|$LOSSLESS_BASE")
 VARIANTS+=("85-no-cpu|$LOSSLESS_BASE --cpu-share 0")   # CPU-лейн не делит DDR-полосу со стейджингом
 VARIANTS+=("86-threads-all|$LOSSLESS_BASE --threads 0")   # все логические (32) против 16 физических в проде
 VARIANTS+=("87-reserve256|$LOSSLESS_BASE --vram-reserve-mib 256")   # свободные МиБ карты — кэшу экспертов
+# 92 — четыре победителя 2026-11-29 вместе (spin/pcie/reserve/topup, каждая +7..+11% одна): складываются
+# они или садятся на одну IO-полосу — это вопрос стека, а не отдельных ручек.  Прод-кандидат.
+VARIANTS+=("92-combo-decode|$LOSSLESS_BASE --vram-reserve-mib 256 ENV:STRATA_POLY_SPIN=400000 ENV:STRATA_POLY_PCIE_FRAC=0.35 ENV:STRATA_POLY_POOL_TOPUP=0")
 
 # --- 2026-11-24, по профилю [moe]: половина вычисляемых экспертов идёт на CPU (18 мс/токен), потому что
 # STRATA_FREEZE_EXPERTS отключает всю адаптацию кэша (follow/start_swaps/mind_vram/grow_cache). 88 снимает
