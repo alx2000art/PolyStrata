@@ -50,7 +50,9 @@ protected:
     /// draft_step() is the plain-transformer form, and a DSV4 block's input is the four streams' hc mix, not the
     /// eh_proj row itself - the difference measured 1 of 115 drafts accepted where the same file reads 74%.
     void draft_step(int32_t token, int i) override;
-    bool draft_raw_hidden() const override { return true; }   // output_rows writes the hc_head row, pre-norm
+    int draft_hidden_rows() const override { return kHc; }   // the target's raw hc-state: four rows a token
+    void draft_block_rows(const int32_t* tokens, int first, int n) override;
+    void draft_prep(int32_t token, int64_t pos, const float* h_streams);
     void shift_rows(ptrdiff_t by) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;

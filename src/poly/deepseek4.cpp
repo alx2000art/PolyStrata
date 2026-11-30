@@ -184,8 +184,9 @@ void DeepSeek4::output_rows(int first, int rows, float* h) {
     load_head_mix();
     hc_head(r_ + (size_t) first * kHc * n_embd_, fp(hc_head_fn_), fp(hc_head_scale_), fp(hc_head_base_), mix_, cur_,
             n_embd_, rows, rms_eps_, hc_eps_, st_);
-    if (hn_raw_)
-        copy2(cur_, hn_raw_ + (size_t) first * n_embd_, rows * n_embd_, nullptr, nullptr, 0, st_);
+    if (hn_raw_)   // the draft's h: the raw hc-state itself - the streams the head mix just read
+        copy2(r_ + (size_t) first * kHc * n_embd_, hn_raw_ + (size_t) first * kHc * n_embd_, rows * kHc * n_embd_,
+              nullptr, nullptr, 0, st_);
     rms_norm(cur_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
 }
 
@@ -775,22 +776,50 @@ void DeepSeek4::block_rows(int64_t pos, int n) {
     attention(blocks_[(size_t) n_layer_], n_layer_, pos, n);
 }
 
-// One token through the draft block with this architecture's own chain: layer_head/layer_tail's math
-// (hc_pre -> attention -> hc_post -> hc_pre -> MoE -> hc_post) on the block's four streams - the eh_proj row in
-// all four, as the model starts its own streams from the embedding - and the model's head read (hc_head and the
-// head's norm) for the block's output row.  The shared draft_step() adds plain residuals, which a
-// hyper-connection layer never does; the MTP-only file accepts 1 of 115 drafts through that form.
-void DeepSeek4::draft_step(int32_t token, int i) {
+// One token's draft input, as the reference builds it (mainline llama.cpp's deepseek4 draft-mtp, ik PR 2216):
+// for every one of the four streams, concat(enorm(emb), hnorm(h_s)) - hnorm is applied to each stream's row with
+// the same 4096 weights - and eh_proj [2*n_embd -> n_embd] maps the pair to that stream of the block.  Leaves the
+// block's attention input normed in xn_ and quantized in xq_; the four streams stay in draft_r4_.
+void DeepSeek4::draft_prep(int32_t token, int64_t pos, const float* h_streams) {
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
-    float* own = hn_ + n_embd_;   // the block's output, which stands in for the model's from the second guess on
-    float* x = draft_input(&token, pos_ + i, i == 0 ? hn_ : own, 1, false);
-    for (int h = 0; h < kHc; ++h)
-        copy2(x, draft_r4_ + (size_t) h * n_embd_, n_embd_, nullptr, nullptr, 0, st_);
+    const size_t e = (size_t) n_embd_;
+    // a draft turn runs one token after another without waiting for the card: the copy of the token before may
+    // still be reading h_r_, so the host waits for it before writing this one's rows
+    if (!ev_hr_) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        ev_hr_ = ev;
+    } else {
+        ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+    }
+    input(token, pos, h_r_);
+    copy2(h_r_, cur_, n_embd_, nullptr, nullptr, 0, st_);
+    ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+    rms_norm(cur_, fp(d_enorm_), xn_, n_embd_, 1, rms_eps_, st_);
+    for (int s = 0; s < kHc; ++s) {
+        copy2(xn_, r_ + (size_t) s * 2 * e, n_embd_, nullptr, nullptr, 0, st_);   // e_norm of the pair
+        rms_norm(h_streams + (size_t) s * e, fp(d_hnorm_), r_ + (size_t) s * 2 * e + e, n_embd_, 1, rms_eps_, st_);
+    }
+    lin(d_proj_, r_, draft_r4_, kHc);   // the four pairs -> the block's four streams
     hc_pre(draft_r4_, fp(B.hc_attn_fn), fp(B.hc_attn_scale), fp(B.hc_attn_base), mix_, hcw_, cur_, n_embd_, 1,
            rms_eps_, hc_eps_, sinkhorn_, st_);
     rms_norm(cur_, fp(L.attn_norm), xn_, n_embd_, 1, rms_eps_, st_);
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+}
+
+// One token through the draft block with this architecture's own chain: the per-stream input pair, then
+// layer_head/layer_tail's math (hc_pre -> attention -> hc_post -> hc_pre -> MoE -> hc_post) and the model's head
+// read.  The h is the target's RAW hc-state: the last call's last token for the first guess (hn_raw_), the
+// previous guess's own streams after it.
+void DeepSeek4::draft_step(int32_t token, int i) {
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    const size_t e = (size_t) n_embd_;
+    float* own = hn_ + n_embd_;   // the block's output, which stands in for the model's from the second guess on
+    const int last = i == 0 ? (draft_last_n_ > 0 ? draft_last_n_ - 1 : 0) : 0;
+    const float* h = i == 0 ? hn_raw_ + (size_t) last * kHc * e : draft_r4_;
+    draft_prep(token, pos_ + i, h);
     block_attend(pos_ + i, 1);
     hc_post(ao_, hcw_, draft_r4_, n_embd_, 1, st_);
     hc_pre(draft_r4_, fp(B.hc_ffn_fn), fp(B.hc_ffn_scale), fp(B.hc_ffn_base), mix_, hcw_, cur_, n_embd_, 1,
@@ -811,6 +840,18 @@ void DeepSeek4::draft_step(int32_t token, int i) {
     head.n_out = draft_rows();
     lin(head, own, logits_, 1);
     finish_logits(logits_, 1);
+}
+
+// The block's KV rows for a call's tokens, built with the per-stream input the target's raw hc-state needs.
+// The block's attention reads only the last window of rows, so the rows older than it - overwritten in the
+// ring by whatever comes next - are not built.
+void DeepSeek4::draft_block_rows(const int32_t* tokens, int first, int n) {
+    const size_t e = (size_t) n_embd_;
+    const int from = std::max(first, n - window_);
+    for (int t = from; t < n; ++t) {
+        draft_prep(tokens[t], pos_ + t, hn_raw_ + (size_t) t * kHc * e);
+        block_rows(pos_ + t, 1);
+    }
 }
 
 // A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.
