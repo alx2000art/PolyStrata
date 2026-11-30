@@ -875,7 +875,6 @@ protected:
     float* hn_ = nullptr;
     float* hn_raw_ = nullptr;   ///< the target's raw hidden the draft's hnorm reads: the shared form's one row a
                                 ///< token, a streams' architecture's draft_hidden_rows() of them
-    int draft_last_n_ = 0;      ///< the rows the last call wrote: the draft's first pair takes the last one
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
     int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,

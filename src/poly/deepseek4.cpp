@@ -184,9 +184,10 @@ void DeepSeek4::output_rows(int first, int rows, float* h) {
     load_head_mix();
     hc_head(r_ + (size_t) first * kHc * n_embd_, fp(hc_head_fn_), fp(hc_head_scale_), fp(hc_head_base_), mix_, cur_,
             n_embd_, rows, rms_eps_, hc_eps_, st_);
-    if (hn_raw_)   // the draft's h: the raw hc-state itself - the streams the head mix just read
-        copy2(r_ + (size_t) first * kHc * n_embd_, hn_raw_ + (size_t) first * kHc * n_embd_, rows * kHc * n_embd_,
-              nullptr, nullptr, 0, st_);
+    if (hn_raw_)   // the draft's h: the raw hc-state itself, one row block past the previous call's last (the
+                   // same +1 offset hn_ keeps: token t's pair takes the output for the token before it)
+        copy2(r_ + (size_t) first * kHc * n_embd_, hn_raw_ + (size_t) (first + 1) * kHc * n_embd_,
+              rows * kHc * n_embd_, nullptr, nullptr, 0, st_);
     rms_norm(cur_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
 }
 
@@ -815,10 +816,9 @@ void DeepSeek4::draft_prep(int32_t token, int64_t pos, const float* h_streams) {
 void DeepSeek4::draft_step(int32_t token, int i) {
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
-    const size_t e = (size_t) n_embd_;
     float* own = hn_ + n_embd_;   // the block's output, which stands in for the model's from the second guess on
-    const int last = i == 0 ? (draft_last_n_ > 0 ? draft_last_n_ - 1 : 0) : 0;
-    const float* h = i == 0 ? hn_raw_ + (size_t) last * kHc * e : draft_r4_;
+    // row 0 of hn_raw_ is the last call's last output (draft_rows shifts it there): the first pair's h
+    const float* h = i == 0 ? hn_raw_ : draft_r4_;
     draft_prep(token, pos_ + i, h);
     block_attend(pos_ + i, 1);
     hc_post(ao_, hcw_, draft_r4_, n_embd_, 1, st_);

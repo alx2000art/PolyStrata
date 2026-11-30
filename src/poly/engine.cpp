@@ -2571,7 +2571,9 @@ void Engine::alloc() {
     state_n_ = rec_n_ + (draft_ ? (size_t) n_embd_ : 0);
     const size_t state_floats =
         state_n_ +
-        (draft_ ? (size_t) rows_ * n_embd_ * (size_t) (1 + std::max(0, draft_hidden_rows())) : 0);
+        (draft_ ? (size_t) rows_ * n_embd_ +
+                      (size_t) (rows_ + 1) * n_embd_ * (size_t) std::max(0, draft_hidden_rows())
+                : 0);
     state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
     if (draft_ || eagle3_) {
         hn_ = state_ + rec_n_;
@@ -5941,10 +5943,12 @@ void Engine::draft_block_rows(const int32_t* tokens, int first, int n) {
 }
 
 void Engine::draft_rows(const int32_t* tokens, int first, int n) {
-    const size_t e = (size_t) n_embd_;
+    const size_t e = (size_t) n_embd_, hr = (size_t) std::max(0, draft_hidden_rows());
     if (block_layer_ && first < n) draft_block_rows(tokens, first, n);
-    draft_last_n_ = n;   // the row the draft's first pair takes: the last one the call wrote
-    if (!hn_raw_ && draft_) copy2(hn_ + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+    // the last output's row block becomes row 0: the next call's first token pairs with it (hn_'s own shift,
+    // one row at a time; the streams' state is hr rows a token, and its row 0 keeps the same "+1" meaning)
+    if (hn_raw_ && hr) copy2(hn_raw_ + (size_t) n * hr * e, hn_raw_, (int) (hr * e), nullptr, nullptr, 0, st_);
+    else if (draft_) copy2(hn_ + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
     ahead_pos_ = -1;
 }
 
