@@ -255,7 +255,11 @@ void DeepSeek4::load_layer(int il) {
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
     const int n_mix = kHc * (2 + kHc);
 
-    B.ratio = ratio_[(size_t) il];
+    // The draft block after the model's layers (il == n_layer_, the nextn file) has no entry in
+    // attention.compress_ratios: the MTP block carries no compressors (the DSPARK blocks' ratios are [0,0,0]
+    // the same way), and reading past the array read a nonzero neighbour - the load then went looking for
+    // blk.43.attn_compressor_kv.weight that the MTP-only file does not have.
+    B.ratio = il < (int) ratio_.size() ? ratio_[(size_t) il] : 0;
     B.rope = B.ratio ? rope_comp_ : rope_raw_;
     L.fixed = true;   // the launches read the position on the card when recorded; head_key() numbers their sizes
     L.attn_norm = f32("attn_norm.weight", n_embd_);
