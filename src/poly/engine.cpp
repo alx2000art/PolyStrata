@@ -6250,28 +6250,6 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     return h_guess_->token;
 }
 
-// The same step's logits left in the pinned host row, for the caller's own pick: a greedy request's token is the
-// argmax of logits the sampler has penalized (repetition/frequency/presence over the last penalty_last_n), and the
-// block's likeliest() is the raw argmax - every position where a penalty flips the order was a guess the target
-// could not make, and its window lost for a token the round then had to take alone.  The read is over the block's
-// vocabulary (draft_rows()); the row itself is n_vocab_ wide.
-void Engine::draft_logits(int32_t token, int i) {
-    OnCard here(device_, split_);
-    if (!draft_) throw std::logic_error("draft: this model has no block that guesses ahead");
-    if (token < 0 || token >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
-    if (i < 0 || pos_ + i >= opt_.max_context) throw std::logic_error("draft: the position is outside the context");
-    cover(pos_ + i + 1);
-    ck(cudaStreamSynchronize(cs(st_)), "draft");
-    draft_step(token, i);
-    ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
-       "draft logits");
-    ck(cudaStreamSynchronize(cs(st_)), "draft");
-    if (i == 0) {
-        ahead_pos_ = pos_;
-        ahead_tok_ = token;
-    }
-}
-
 int most_likely(const float* logits, int n) {
     const float* at = std::find(logits, logits + n, largest(logits, n));
     return at == logits + n ? 0 : (int) (at - logits);
