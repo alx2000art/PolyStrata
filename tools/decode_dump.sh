@@ -22,6 +22,28 @@ BOOT_TIMEOUT="${BOOT_TIMEOUT:-3600}"
 die() { echo "decode_dump: $*" >&2; exit 1; }
 cfg() { "$PY" -c 'import json,sys;c=json.load(open(sys.argv[1],encoding="utf-8-sig"));print(c.get(sys.argv[2]) or "")' "$CFG" "$1"; }
 
+# The config must parse before anything is touched: a hand edit (a comma, a flag removed) leaves the file
+# unusable for the server, and arming on top of it only hides the original mistake under a restart.
+preflight() {
+  "$PY" - "$CFG" <<'PYCHECK' || exit 1
+import json, sys
+p = sys.argv[1]
+try:
+    json.load(open(p, encoding="utf-8-sig"))
+except FileNotFoundError:
+    print(f"decode_dump: нет конфига {p}", file=sys.stderr)
+    sys.exit(1)
+except json.JSONDecodeError as e:
+    print(f"decode_dump: {p}: JSON не парсится ({e})", file=sys.stderr)
+    lines = open(p, encoding="utf-8-sig", errors="replace").read().splitlines()
+    for i in range(max(0, e.lineno - 3), min(len(lines), e.lineno + 2)):
+        mark = ">>" if i + 1 == e.lineno else "  "
+        print(f"  {mark} {i + 1:4d}: {lines[i]}", file=sys.stderr)
+    print("decode_dump: поправь конфиг (обычно пропущенная/лишняя запятая), затем повтори arm", file=sys.stderr)
+    sys.exit(1)
+PYCHECK
+}
+
 port_open() { (exec 3<>"/dev/tcp/${HOST:-127.0.0.1}/${PORT}") 2>/dev/null; }
 
 stop_server() {
@@ -46,6 +68,7 @@ wait_ready() {
 arm() {
   [[ -f "$STATE" ]] && die "уже взведено ($STATE) — сначала report или disarm"
   [[ -f "$CFG" ]] || die "нет конфига: $CFG"
+  preflight || die "конфиг не парсится — arm не тронул ни файлы, ни сервер"
   PORT="$(cfg port)"; PORT="${PORT:-1524}"
   HOST="$(cfg host)"; HOST="${HOST:-127.0.0.1}"
   API_KEY="$(cfg api_key)"
