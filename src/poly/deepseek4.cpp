@@ -379,6 +379,7 @@ void DeepSeek4::assign_scratch() {
     const size_t n = (size_t) rows_, heads = n * n_head_ * head_dim_;
     mix_ = fbuf(n * (kHc * (2 + kHc) + 1));
     hcw_ = fbuf(n * (kHc + kHc * kHc));
+    if (block_layer_) draft_r4_ = fbuf((size_t) kHc * n_embd_);   // the draft block's four streams
     t1_ = fbuf(n * q_rank_);
     qr_ = fbuf(n * q_rank_);
     q_ = fbuf(heads);   // the queries, and after the attention its output in groups (out_proj())
@@ -768,6 +769,44 @@ void DeepSeek4::block_attend(int64_t pos, int n) {
 void DeepSeek4::block_rows(int64_t pos, int n) {
     if (!block_layer_) return;
     attention(blocks_[(size_t) n_layer_], n_layer_, pos, n);
+}
+
+// One token through the draft block with this architecture's own chain: layer_head/layer_tail's math
+// (hc_pre -> attention -> hc_post -> hc_pre -> MoE -> hc_post) on the block's four streams - the eh_proj row in
+// all four, as the model starts its own streams from the embedding - and the model's head read (hc_head and the
+// head's norm) for the block's output row.  The shared draft_step() adds plain residuals, which a
+// hyper-connection layer never does; the MTP-only file accepts 1 of 115 drafts through that form.
+void DeepSeek4::draft_step(int32_t token, int i) {
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    float* own = hn_ + n_embd_;   // the block's output, which stands in for the model's from the second guess on
+    float* x = draft_input(&token, pos_ + i, i == 0 ? hn_ : own, 1, false);
+    for (int h = 0; h < kHc; ++h)
+        copy2(x, draft_r4_ + (size_t) h * n_embd_, n_embd_, nullptr, nullptr, 0, st_);
+    hc_pre(draft_r4_, fp(B.hc_attn_fn), fp(B.hc_attn_scale), fp(B.hc_attn_base), mix_, hcw_, cur_, n_embd_, 1,
+           rms_eps_, hc_eps_, sinkhorn_, st_);
+    rms_norm(cur_, fp(L.attn_norm), xn_, n_embd_, 1, rms_eps_, st_);
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+    block_attend(pos_ + i, 1);
+    hc_post(ao_, hcw_, draft_r4_, n_embd_, 1, st_);
+    hc_pre(draft_r4_, fp(B.hc_ffn_fn), fp(B.hc_ffn_scale), fp(B.hc_ffn_base), mix_, hcw_, cur_, n_embd_, 1,
+           rms_eps_, hc_eps_, sinkhorn_, st_);
+    rms_norm(cur_, fp(L.ffn_norm), xn_, n_embd_, 1, rms_eps_, st_);
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+    moe_router(L, 1);
+    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+    moe_shared(L, n_layer_, 1);
+    tok_ = nullptr;   // a guess's row has no token of the sequence
+    if (moe(L, n_layer_, 1)) moe_add(1);
+    hc_post(fo_, hcw_, draft_r4_, n_embd_, 1, st_);
+    load_head_mix();
+    hc_head(draft_r4_, fp(hc_head_fn_), fp(hc_head_scale_), fp(hc_head_base_), mix_, cur_, n_embd_, 1, rms_eps_,
+            hc_eps_, st_);
+    rms_norm(cur_, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
+    Dev head = output_;   // the matrix's first rows are the common tokens'
+    head.n_out = draft_rows();
+    lin(head, own, logits_, 1);
+    finish_logits(logits_, 1);
 }
 
 // A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.

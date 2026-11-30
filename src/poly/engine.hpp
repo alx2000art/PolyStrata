@@ -575,7 +575,7 @@ protected:
     std::unique_ptr<uint8_t[]> q5_0_copy(int il, const uint8_t* src, size_t blocks);
     void alloc();
     void shared_scratch();
-    float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
+    float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n, bool norm_in = true);
     void draft_rows(const int32_t* tokens, int first, int n);
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;

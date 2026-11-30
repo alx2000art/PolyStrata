@@ -46,6 +46,10 @@ protected:
     /// base class's hooks do nothing and the draft adds whatever attention output the last model call left.
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
+    /// The draft block's chain with the hyper-connections this architecture runs its layers with: the shared
+    /// draft_step() is the plain-transformer form, and a DSV4 block's input is the four streams' hc mix, not the
+    /// eh_proj row itself - the difference measured 1 of 115 drafts accepted where the same file reads 74%.
+    void draft_step(int32_t token, int i) override;
     void shift_rows(ptrdiff_t by) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
@@ -116,6 +120,7 @@ private:
 
     // device scratch
     float *mix_ = nullptr, *hcw_ = nullptr;
+    float* draft_r4_ = nullptr;   ///< the draft block's four streams (the eh_proj row in each), draft_step's override
     float *t1_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *kv_ = nullptr, *att_ = nullptr, *ag_ = nullptr,
           *oa_ = nullptr, *ob_ = nullptr;
     float *ckv_ = nullptr, *cscore_ = nullptr;

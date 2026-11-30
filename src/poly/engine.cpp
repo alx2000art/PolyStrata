@@ -5897,7 +5897,7 @@ void Engine::keep(int n) {
 //
 // h_r_ is written once the card has read the last copy out of it (ev_hr_): read()'s draft turn calls this for one
 // call after another without waiting for the card in between.
-float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, int n) {
+float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, int n, bool norm_in) {
     const size_t e = (size_t) n_embd_, rows = (size_t) n;
     // read()'s draft turn calls this for one call after another without waiting for the card: the copy of the call
     // before may still be reading h_r_, so the host waits for it before writing the next call's rows
@@ -5916,8 +5916,10 @@ float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, i
     rms_norm(h, fp(d_hnorm_), r_ + e, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
     float* x = r_ + 2 * rows * e;
     lin(d_proj_, r_, x, n);
-    rms_norm(x, fp(layers_[(size_t) n_layer_].attn_norm), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    if (norm_in) {   // a hyper-connection layer norms its own mixed input instead (draft_step's override)
+        rms_norm(x, fp(layers_[(size_t) n_layer_].attn_norm), xn_, n_embd_, n, rms_eps_, st_);
+        kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    }
     return x;
 }
 
