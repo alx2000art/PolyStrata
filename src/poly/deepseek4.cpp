@@ -753,6 +753,23 @@ void DeepSeek4::moe_shared(const Layer& L, int il, int n) {
     lin(L.sh_down, h_, fo_, n);
 }
 
+// The draft block's attention.  The block (layer n_layer_, --draft-model) is a DSV4 layer with ratio 0: the
+// raw window's rows, no compressor, no indexer - the same attention() the model's layers run, on the block's own
+// Block (its KV ring was allocated for it and its weights loaded from the draft file).  Before this, the base
+// class's hooks did nothing: draft_step added the ao_ of whatever attention ran last (the model's own output at
+// the previous token), and the drafts collapsed to a copy of that row - 6 of 108 accepted where the same file
+// measures 74%.  block_rows() only has to leave the rows; it runs the same call, whose attended output is
+// dropped by the caller.
+void DeepSeek4::block_attend(int64_t pos, int n) {
+    if (!block_layer_) return;
+    attention(blocks_[(size_t) n_layer_], n_layer_, pos, n);
+}
+
+void DeepSeek4::block_rows(int64_t pos, int n) {
+    if (!block_layer_) return;
+    attention(blocks_[(size_t) n_layer_], n_layer_, pos, n);
+}
+
 // A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.
 void DeepSeek4::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];

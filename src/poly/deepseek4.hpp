@@ -41,6 +41,11 @@ protected:
     int streams() const override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
+    /// The draft block's own attention (the nextn layer, --draft-model): the raw-window attention the model's
+    /// layers run with their compressor out of it (ratio 0), on the block's own KV ring.  Without these, the
+    /// base class's hooks do nothing and the draft adds whatever attention output the last model call left.
+    void block_attend(int64_t pos, int n) override;
+    void block_rows(int64_t pos, int n) override;
     void shift_rows(ptrdiff_t by) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
