@@ -2569,11 +2569,15 @@ void Engine::alloc() {
     read_rows_ = rows_ < kStageRows ? rows_ : std::max(rows_, (int) most / rows_ * rows_);
     rec_n_ = recurrent_floats();
     state_n_ = rec_n_ + (draft_ ? (size_t) n_embd_ : 0);
-    const size_t state_floats = state_n_ + (draft_ ? (size_t) rows_ * n_embd_ * (draft_hidden_rows() > 0 ? 1 + draft_hidden_rows() : 1) : 0);
+    const size_t state_floats =
+        state_n_ +
+        (draft_ ? (size_t) rows_ * n_embd_ * (size_t) (1 + std::max(0, draft_hidden_rows())) : 0);
     state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
     if (draft_ || eagle3_) {
         hn_ = state_ + rec_n_;
-        hn_raw_ = draft_hidden_rows() > 0 ? hn_ + n_embd_ + (size_t) rows_ * n_embd_ : nullptr;
+        // the raw area exists only when the draft block does: the EAGLE-3 drafter is its own class and must
+        // never be handed a pointer past an unallocated area (a write there corrupts the heap)
+        hn_raw_ = draft_ && draft_hidden_rows() > 0 ? hn_ + n_embd_ + (size_t) rows_ * n_embd_ : nullptr;
         h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
     }
     // window(): the state after tokens of it, for keep(), and every token's logits
