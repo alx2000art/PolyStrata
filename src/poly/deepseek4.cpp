@@ -178,10 +178,14 @@ void DeepSeek4::shift_rows(ptrdiff_t by) {
 }
 
 // The model's output for `rows` tokens from row `first` of the call: the streams mixed by their own weights, normed.
+// With the draft block running, the mixed row before the norm goes to hn_raw_ too - the MTP's hnorm reads the raw
+// hidden (the reference's 74%), and the normed row is only the logits' input.
 void DeepSeek4::output_rows(int first, int rows, float* h) {
     load_head_mix();
     hc_head(r_ + (size_t) first * kHc * n_embd_, fp(hc_head_fn_), fp(hc_head_scale_), fp(hc_head_base_), mix_, cur_,
             n_embd_, rows, rms_eps_, hc_eps_, st_);
+    if (hn_raw_)
+        copy2(cur_, hn_raw_ + (size_t) first * n_embd_, rows * n_embd_, nullptr, nullptr, 0, st_);
     rms_norm(cur_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
 }
 

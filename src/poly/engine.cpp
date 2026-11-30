@@ -823,7 +823,7 @@ void Engine::take_bound(int s) {
     ahead_pos_ = q.ahead_pos;
     ahead_tok_ = q.ahead_tok;
     state_ = q.state;
-    if (draft_) hn_ = state_ + rec_n_;
+    if (draft_) hn_ = state_ + rec_n_, hn_raw_ = draft_raw_hidden() ? hn_ + n_embd_ + (size_t) rows_ * n_embd_ : nullptr;
     kv_ = std::exchange(q.kv, {});
     bufs_ = std::exchange(q.bufs, {});
     images_ = std::exchange(q.images, {});
@@ -2569,10 +2569,11 @@ void Engine::alloc() {
     read_rows_ = rows_ < kStageRows ? rows_ : std::max(rows_, (int) most / rows_ * rows_);
     rec_n_ = recurrent_floats();
     state_n_ = rec_n_ + (draft_ ? (size_t) n_embd_ : 0);
-    const size_t state_floats = state_n_ + (draft_ ? (size_t) rows_ * n_embd_ : 0);
+    const size_t state_floats = state_n_ + (draft_ ? (size_t) rows_ * n_embd_ * (draft_raw_hidden() ? 2 : 1) : 0);
     state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
     if (draft_ || eagle3_) {
         hn_ = state_ + rec_n_;
+        hn_raw_ = draft_raw_hidden() ? hn_ + n_embd_ + (size_t) rows_ * n_embd_ : nullptr;
         h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
     }
     // window(): the state after tokens of it, for keep(), and every token's logits
@@ -2593,7 +2594,7 @@ void Engine::alloc() {
         ahead_pos_ = -1;
         state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
         ck(cudaMemset(state_, 0, state_n_ * sizeof(float)), "the recurrent state");
-        if (draft_) hn_ = state_ + rec_n_;
+        if (draft_) hn_ = state_ + rec_n_, hn_raw_ = draft_raw_hidden() ? hn_ + n_embd_ + (size_t) rows_ * n_embd_ : nullptr;
         alloc_caches();
         cover(1);
     }
@@ -5924,15 +5925,18 @@ float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, i
 }
 
 // The rows the draft block's attention keeps for tokens [first, n) of a call that has run: token i is at pos() + i,
-// and hn_'s row i is the model's output for the token before it.  A row is all a later guess reads of a token, so
-// the rest of the block is not computed for it.  Then the call's last output is the one the next token pairs with.
+// and hn_raw_'s row i is the model's pre-head output for the token before it - the MTP's hnorm reads the raw
+// hidden, not the logits' normed row.  A row is all a later guess reads of a token, so the rest of the block is
+// not computed for it.  Then the call's last raw row is the one the next token pairs with.
 void Engine::draft_rows(const int32_t* tokens, int first, int n) {
     const size_t e = (size_t) n_embd_;
     if (block_layer_ && first < n) {
-        draft_input(tokens + first, pos_ + first, hn_ + (size_t) first * e, n - first);
+        draft_input(tokens + first, pos_ + first,
+                    hn_raw_ ? hn_raw_ + (size_t) first * e : hn_ + (size_t) first * e, n - first);
         block_rows(pos_ + first, n - first);
     }
-    copy2(hn_ + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+    if (hn_raw_) copy2(hn_raw_ + (size_t) (n - 1) * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+    else copy2(hn_ + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
     ahead_pos_ = -1;
 }
 

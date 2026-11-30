@@ -443,6 +443,9 @@ protected:
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
     virtual void draft_step(int32_t token, int i);
+    /// The draft block's h (hn_raw_) is the raw pre-head hidden: an architecture whose head mixes streams
+    /// (DeepSeek V4's hc_head) writes it there, and the reference MTP's hnorm reads it instead of the normed row.
+    virtual bool draft_raw_hidden() const { return false; }
     /// The floats of every recurrent layer's state together.  They are state_'s first.
     virtual size_t recurrent_floats() const = 0;
     /// Whether the recurrent layers leave their state after any tokens of a call, and not only after its first
@@ -866,6 +869,8 @@ protected:
     // The draft block reads the model's output for the token before each of its tokens.  Row 0 is the output of
     // the last token of the sequence, and the outputs of the tokens of the call under way follow it.
     float* hn_ = nullptr;
+    float* hn_raw_ = nullptr;   ///< the same rows before the head's norm: the MTP's hnorm input (the reference
+                                ///< feeds the raw last hidden, not the logits' row - the philpax card's 74% vs 8%)
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
     int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,
