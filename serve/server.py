@@ -174,8 +174,16 @@ LOW_EFFORT = EFFORT_TEXT["low"]
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
 LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
-LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checked for a short period (#1753)
-LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
+LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checked for a period (#1753)
+# #1753 capped the period at 64 chars for a digit run.  A roleplay answer's loop is a whole sentence block: the
+# "И сейчас я вспоминаю свою жизнь..." and "Мы продолжаем наш рассказ. Сейчас же империя..." cycles came round at
+# ~300 chars a period and ran to the thinking budget, 0.25 coverage included.  A tail of 2,048 chars that is
+# exactly one block repeated is a loop whatever the block's length, so the period is read up to a quarter the tail.
+LOOP_TAIL_PERIOD = LOOP_TAIL_CHARS // 4
+# A look needs enough text to judge: the old fixed 2,000-item floor meant a thinking budget of 2,250 tokens never
+# reached one (Russian runs ~1,500 items there), so #728's recovery could not fire at the budgets the loops were
+# seen at.  Below this many items there is still no judgement at all.
+LOOP_MIN_WORDS = 600
 
 
 def reasoning_repeat_coverage(text):
@@ -186,15 +194,19 @@ def reasoning_repeat_coverage(text):
     word (a 24k-digit string cycling an 11-digit pattern): the word split makes it a single word and no word count
     grows, and #606's token run never grows either (the tokenizer has no multi-digit tokens), so before the word
     count the last LOOP_TAIL_CHARS chars are checked for a period of at most LOOP_TAIL_PERIOD, and a periodic tail
-    reads as full coverage: it is all of the recent output, repeated.
+    reads as full coverage: it is all of the recent output, repeated.  The same check catches a paragraph loop
+    (a sentence block repeating as one period), and the word window shrinks to the reasoning at hand so the
+    coverage check can fire inside a thinking budget shorter than 2,000 words (LOOP_MIN_WORDS).
     """
     tail = text[-LOOP_TAIL_CHARS:].lower()
     if len(tail) == LOOP_TAIL_CHARS and any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
         return 1.0
     words = re.findall(r"\w+|[^\w\s]", text.lower())[-LOOP_HISTORY_WORDS:]
-    width, window = 12, 2000
-    if len(words) < window:
+    width = 12
+    if len(words) < LOOP_MIN_WORDS:
         return 0.0
+    # the window is all of the reasoning when the budget has not grown past it yet (see LOOP_MIN_WORDS)
+    window = min(2000, len(words))
     grams = [tuple(words[i:i + width]) for i in range(len(words) - width + 1)]
     counts = collections.Counter(grams)
     start = max(0, len(words) - window)
