@@ -166,6 +166,18 @@ public:
         return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
     }
 
+    /// The guess a request's sampler picks: the same penalties the model's own pick gets (llama.cpp's chain
+    /// penalizes before most_likely() at temperature 0), then the argmax over the block's vocabulary.  The block's
+    /// own likeliest() is the raw argmax, and a penalty'd order puts a different token first at many positions.
+    int32_t pick_greedy(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history) {
+        float* l = const_cast<float*>(logits);
+        if (!penalizes(s)) return strata::poly::most_likely(l, n_vocab);
+        penalize(s, history, l);
+        const int32_t id = strata::poly::most_likely(l, n_vocab);
+        unpenalize(l);
+        return id;
+    }
+
     // STRATA_POLY_SAMPLE_DEBUG=1: the sampler's own cost, a line a request (the host's share of a token)
     void report(const char* tag) {
         static const bool on = std::getenv("STRATA_POLY_SAMPLE_DEBUG") != nullptr;
@@ -621,11 +633,22 @@ struct Session {
                         return v != nullptr && v[0] == '1';
                     }();
                     int n_d = 0;
+                    std::vector<int32_t> dh;   // a guess's own position's history: the tokens so far, then the guesses before it
                     for (int32_t from = (draft_prev && !history.empty()) ? history.back() : t;
                          n_d < std::min(most, kBlockWindow) - 1 && guesses.wants(n_d); from = d[n_d++]) {
-                        float p = 0.f;
+                        float p = 1.f;   // the host pick's sure_ input: the sampler's own pick, not the block's raw one
                         const Clock::time_point asked_at = Clock::now();
-                        d[n_d] = engine.draft(from, n_d, &p);
+                        if (engine.draft_host_pick()) {
+                            // the guess from the same chain that picks the model's tokens: the request's penalties
+                            // at greedy, then the argmax - where the penalties flip the block's raw order, this is
+                            // the token the target's own pick makes, and the raw argmax was a lost window
+                            engine.draft_logits(from, n_d);
+                            dh.assign(history.begin(), history.end());
+                            dh.insert(dh.end(), d, d + n_d);
+                            d[n_d] = sampler.pick_greedy(engine.draft_logits_host(), engine.draft_rows(), s, dh);
+                        } else {
+                            d[n_d] = engine.draft(from, n_d, &p);
+                        }
                         if (draft_prev && n_d == 0) {
                             ++r.eagle_seed_tot;
                             if (d[0] == t) ++r.eagle_seed_hit;

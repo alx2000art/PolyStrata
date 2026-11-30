@@ -358,6 +358,18 @@ public:
     /// the block, since load.  Two or more in one read are back-to-back refills of its pinned input rows.
     int64_t read_draft_calls_for_test() const { return next_ ? next_->read_draft_calls_for_test() : read_draft_calls_; }
     int32_t draft(int32_t token, int i, float* prob);
+    /// The same step's logits, left in the pinned host row (draft_logits_host()), and the guess picked from them by
+    /// the caller's sampler: at greedy the target's own pick is the argmax of the request's *penalized* logits
+    /// (Sampler::pick applies the penalties before most_likely()), and the block's likeliest() knows nothing of
+    /// them - wherever a repetition/frequency penalty flips the order, the raw argmax cannot be the token the
+    /// target picks, and that round's window is lost.  On repeating text (code, a chat's own phrases) that is many
+    /// positions.
+    void draft_logits(int32_t token, int i);
+    /// Whether draft_logits() is this model's picker: the nextn block itself.  The EAGLE-3 head and a later card's
+    /// block keep draft(), whose picker is their own.
+    bool draft_host_pick() const { return draft_ && !eagle3_ && !next_; }
+    /// The draft's logits for the last draft_logits() step, the block's vocabulary (draft_rows()) wide.
+    const float* draft_logits_host() const { return h_logits_; }
     /// Whether a call since the last time this was asked recorded launches for replaying, which takes far longer
     /// than the call does afterwards: its time says nothing of the calls to come.
     bool took_record() {
