@@ -3301,6 +3301,7 @@ class Service:
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
+        self.answer_loop_recovery = False                # opt-in: a reply's answer that repeats whole passages ends
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
@@ -4889,6 +4890,8 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        answer_text, answer_coverage = "", 0.0
+        answer_looped, next_answer_check = False, LOOP_CHECK_EVERY   # answer_loop_recovery: the answer repeating them
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         if emb:                                         # strata-poly finds the images' rows by their token
@@ -5032,6 +5035,8 @@ class Service:
                                 for ev in evs:
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
+                                    if self.answer_loop_recovery and ev.kind == "content":
+                                        answer_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
@@ -5056,6 +5061,14 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
+                                if (self.answer_loop_recovery and not answer_looped and parser.state == "content"
+                                        and n >= next_answer_check and not parser.buf and not parser.pending
+                                        and not detok.pending()):
+                                    next_answer_check = n + LOOP_CHECK_EVERY
+                                    answer_coverage = reasoning_repeat_coverage(answer_text)
+                                    if answer_coverage >= LOOP_COVERAGE:
+                                        answer_looped = True     # the answer repeats whole passages: end it here
+                                        break
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
@@ -5196,6 +5209,10 @@ class Service:
                     elif looped:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
+                              "strata-<model>.json; remove it to turn this off)", flush=True)
+                    elif answer_looped:
+                        print(f"[strata] the answer repeated the same passages (coverage={answer_coverage:.3f}) at "
+                              f"{n} tokens: ended as \"length\" (answer_loop_recovery: \"stop\" in "
                               "strata-<model>.json; remove it to turn this off)", flush=True)
                     elif repeated:
                         print(f"[strata] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
@@ -7500,6 +7517,13 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         loops = "recover"
     if loops is not False and loops not in ("stop", "recover"):
         raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not {loops!r}")
+    # a reply's ANSWER that repeats whole passages (the same check as reasoning_loop_recovery): false (default) or
+    # "stop" - the reply ends there as "length", as reasoning_loop_recovery's "stop" does for the thinking
+    aloops = cfg.get("answer_loop_recovery", False)
+    if aloops is True:
+        aloops = "stop"
+    if aloops is not False and aloops != "stop":
+        raise ValueError(f"\"answer_loop_recovery\" must be false or \"stop\", not {aloops!r}")
     try:
         timeout = float(cfg.get("before_load_timeout_s") or BEFORE_LOAD_TIMEOUT_S)
     except (TypeError, ValueError):
@@ -7520,6 +7544,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "repeat_stop_tokens": rs,
         "reasoning_budget_tokens": budget if budget is not None else 0,
         "reasoning_loop_recovery": loops,
+        "answer_loop_recovery": aloops,
         "idle_unload_s": over["idle_unload_s"] if "idle_unload_s" in over else
         number("idle_unload_s", float, "a number of seconds"),
         "min_free_vram_mib": over["min_free_vram_mib"] if "min_free_vram_mib" in over else

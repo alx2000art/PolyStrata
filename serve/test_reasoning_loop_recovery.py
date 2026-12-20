@@ -221,5 +221,34 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
 
 
+class AnswerLoopRecovery(unittest.TestCase):
+    """answer_loop_recovery: "stop" - an answer that repeats whole passages ends the reply as "length"."""
+
+    def setUp(self):
+        self.tok = Tokenizer()
+        self.ids = self.tok.encode('<|im_start|>user\nSolve<|im_end|>\n<|im_start|>assistant\n', parse_special=True)
+        self.loop = 'The answer repeats the same sentence block over and over again. ' * 400
+
+    def run_case(self, enabled):
+        engine = MockEngine(self.tok, [self.loop], max_context=100000)
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.answer_loop_recovery = enabled
+        events = list(service.run(self.ids, False, [], 30000, {}, threading.Event()))
+        done = events[-1][1]
+        return done, ''.join(e.text or '' for kind, e in events if kind == "event" and e.kind == "content")
+
+    def test_a_looping_answer_ends_early_when_enabled(self):
+        done, text = self.run_case("stop")
+        self.assertEqual(done["finish"], "length")
+        self.assertLess(done["completion_tokens"], 5000)
+        self.assertEqual(len(text), done["completion_tokens"])
+
+    def test_off_by_default_the_answer_runs_on(self):
+        done, text = self.run_case(False)
+        self.assertEqual(done["finish"], "stop")
+        self.assertGreater(done["completion_tokens"], 20000)
+
+
 if __name__ == '__main__':
     unittest.main()
