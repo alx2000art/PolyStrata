@@ -12,8 +12,12 @@ It is new here, and it has not been run on a card yet: the code is checked again
 
 - **Dense**: 52 layers, hidden size 6656, SwiGLU FFN 19,968 wide; no routed experts.
 - **Attention**: GQA, 32 query heads and 2 key/value heads of 128 values, RMS norm on queries and keys (the file's
-  `attn_q_norm` carries the `qk_scale_factor`), RoPE theta 500,000 on all 128 values in the consecutive-pair (NORM)
-  layout, and an output gate `sigmoid(attn_gate . attn_in)` before the output projection.
+  `attn_q_norm` carries the `qk_scale_factor`).  The sliding-window layers rotate queries and keys by the position
+  (RoPE theta 500,000 on all 128 values in the consecutive-pair NORM layout); the full-attention layers do **not**
+  rotate them (llama.cpp: `rope_pattern = is_swa_impl`, so `has_rope()` is false on the full layers and
+  `build_rope()` returns the normed tensor unchanged; the model's config says the same with `layer_rope_theta = 0`
+  for the full layers).  The attention output passes the gate `sigmoid(attn_gate . attn_in)` before the output
+  projection.
 - **Norms**: pre-attention and pre-FFN RMS norms (eps 1e-5) and post-attention and post-FFN RMS norms (eps 1e-8)
   before the residual sums; the token embeddings are RMS-normed without weights before the first layer.
 - **Sliding window**: three layers in four attend a window of 2,048 tokens and keep their caches in a ring; every
