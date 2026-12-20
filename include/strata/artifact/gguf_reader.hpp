@@ -499,6 +499,11 @@ private:
             if (nd == 0 || nd > 4) throw std::runtime_error("GGUF: bad n_dims for " + t.name);
             t.shape.resize(nd);
             for (uint32_t d = 0; d < nd; ++d) t.shape[d] = c.read<uint64_t>();
+            // Some converters write every tensor with four dimensions and pad the shorter shapes with 1s
+            // (mradermacher's files: token_embd is [6656, 202048, 1, 1]).  The engine's shape checks count
+            // dimensions, so drop the trailing 1s beyond the second: a matrix stays 2-D, an expert stack 3-D,
+            // a norm [n, 1] (the payload and elements() do not change).
+            while (t.shape.size() > 2 && t.shape.back() == 1) t.shape.pop_back();
             t.type = c.read<uint32_t>();
             t.offset = c.read<uint64_t>();
             tensors_.push_back(std::move(t));
