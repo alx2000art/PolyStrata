@@ -472,15 +472,22 @@ void DeepSeek4::out_proj(Block& B, int n) {
     lin(B.wo_b, y, ao_, n);
 }
 
-// Two matrices of the layer's input (xq_): for a token alone in one launch when they are of a shape and a format.
+// Two matrices of the layer's input (xq_): for a token alone in one launch when they are of a shape and a format
+// (native_mmvq_slots), and for a window of 2 to 8 tokens when they are Q8_0 of one shape (native_mmvq_pair, each
+// product the bits of its own launch; upstream 8580f4a3a's pair launch).
 void DeepSeek4::pair(const Dev& a, const Dev& b, float* ya, float* yb, int n) {
-    if (n == 1 && a.type == b.type && a.n_in == b.n_in && a.n_out == b.n_out &&
+    if (a.type == b.type && a.n_in == b.n_in && a.n_out == b.n_out &&
         kernels::native_mmvq_supported((int) a.type)) {
-        kernels::MmvqSlots slots{};
-        slots.w[0] = a.p, slots.w[1] = b.p;
-        slots.x[0] = slots.x[1] = xq_;
-        slots.y[0] = ya, slots.y[1] = yb;
-        if (kernels::native_mmvq_slots((int) a.type, slots, 2, a.n_in, a.n_out, st_)) return;
+        if (n == 1) {
+            kernels::MmvqSlots slots{};
+            slots.w[0] = a.p, slots.w[1] = b.p;
+            slots.x[0] = slots.x[1] = xq_;
+            slots.y[0] = ya, slots.y[1] = yb;
+            if (kernels::native_mmvq_slots((int) a.type, slots, 2, a.n_in, a.n_out, st_)) return;
+        } else if (n >= 2 && n <= 8 &&
+                   kernels::native_mmvq_pair((int) a.type, a.p, b.p, xq_, ya, yb, a.n_in, a.n_out, n, st_)) {
+            return;
+        }
     }
     lin(a, xn_, ya, n, xq_);
     lin(b, xn_, yb, n, xq_);
