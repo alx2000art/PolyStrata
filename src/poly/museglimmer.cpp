@@ -251,17 +251,20 @@ void MuseGlimmer::store(const float* x, uint16_t* cache, const Block& B, int64_t
     if (head < n) store_f16(x + (size_t) head * width, cache, width, 0, n - head, st_);
 }
 
-// Queries and keys are normed a head and turned by the position in the consecutive-pair layout; the values are
-// stored as they are.  The attention output is multiplied by sigmoid(attn_gate . attn_in) before the output
-// projection.
+// Queries and keys are normed a head; the sliding-window layers turn them by the position in the
+// consecutive-pair layout, the full layers do not turn them at all (llama.cpp: rope_pattern = is_swa_impl, so
+// has_rope() is false there and build_rope() returns the normed tensor as it is; the model's config says the
+// same with layer_rope_theta = 0 for the full layers).  The values are stored as they are.  The attention
+// output is multiplied by sigmoid(attn_gate . attn_in) before the output projection.
 void MuseGlimmer::attn(Block& B, int64_t pos, int n) {
     if (rows_of_) return attn_rows(B, n);
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
+    const int rot = B.swa ? n_rot_ : 0;                 // the full layers: norm only, no rotary
     lin(B.wq, xn_, qraw_, n, xq_);
-    head_norm_rope_pairs(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, B.theta_scale, pos, n,
+    head_norm_rope_pairs(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, rot, B.theta_scale, pos, n,
                          rms_eps_, st_, at);
     lin(B.wk, xn_, kraw_, n, xq_);
-    head_norm_rope_pairs(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, B.theta_scale, pos, n,
+    head_norm_rope_pairs(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, rot, B.theta_scale, pos, n,
                          rms_eps_, st_, at);
     lin(B.wv, xn_, v_, n, xq_);
     lin(B.gate, xn_, g_, n, xq_);   // the gate reads the pre-attention normed input
@@ -290,12 +293,13 @@ void MuseGlimmer::attn_rows(Block& B, int n) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const size_t hq = (size_t) n_head_ * head_dim_, kv = (size_t) n_kv_ * head_dim_;
     const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
+    const int rot = B.swa ? n_rot_ : 0;   // the full layers: norm only, no rotary
     for (int i = 0; i < n; ++i) {
         const Row& r = rows_of_[i];
         const long long* ai = at_ + 2 * i;
-        head_norm_rope_pairs(qraw_ + i * hq, head_dim_, fp(B.q_norm), q_ + i * hq, head_dim_, n_head_, n_rot_,
+        head_norm_rope_pairs(qraw_ + i * hq, head_dim_, fp(B.q_norm), q_ + i * hq, head_dim_, n_head_, rot,
                              B.theta_scale, 0, 1, rms_eps_, st_, ai);
-        head_norm_rope_pairs(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, n_rot_,
+        head_norm_rope_pairs(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, rot,
                              B.theta_scale, 0, 1, rms_eps_, st_, ai);
         uint16_t* kc = (uint16_t*) seq_buf(r.seq, B.keys);
         uint16_t* vc = (uint16_t*) seq_buf(r.seq, B.vals);

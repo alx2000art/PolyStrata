@@ -1,13 +1,15 @@
 // src/poly/museglimmer.hpp - Muse-Glimmer 1.5 30B (llama.cpp architecture "muse-glimmer").
 //
 // A dense model: 52 layers, no routed experts.  Attention is GQA (32 query heads, 2 key/value heads, head dim 128)
-// with per-head RMS norms on queries and keys, rotary embeddings on all 128 values in the consecutive-pair (NORM)
-// layout, and an output gate: sigmoid(wqkv_gate . attn_in) multiplies the attention output before the output
-// projection.  Every layer is pre- and post-normed: the attention's and the FFN's outputs go through an RMS norm
-// (eps 1e-8) before they are added to the residual.  Three layers in four attend a sliding window of 2048 tokens
-// and keep their caches in a ring; every fourth layer attends every token so far.  The FFN is a dense SwiGLU MLP.
-// The token embeddings are RMS-normed without weights before the first layer, and the logits are scaled by
-// logit_scale and capped by a tanh (final_logit_softcapping).
+// with per-head RMS norms on queries and keys; the sliding-window layers turn queries and keys by the position with
+// rotary embeddings on all 128 values in the consecutive-pair (NORM) layout, and the full layers do not turn them
+// (llama.cpp's rope_pattern = is_swa_impl: has_rope() is false on the full layers; the config's
+// layer_rope_theta is 0 there).  An output gate: sigmoid(wqkv_gate . attn_in) multiplies the attention output
+// before the output projection.  Every layer is pre- and post-normed: the attention's and the FFN's outputs go
+// through an RMS norm (eps 1e-8) before they are added to the residual.  Three layers in four attend a sliding
+// window of 2048 tokens and keep their caches in a ring; every fourth layer attends every token so far.  The FFN
+// is a dense SwiGLU MLP.  The token embeddings are RMS-normed without weights before the first layer, and the
+// logits are scaled by logit_scale and capped by a tanh (final_logit_softcapping).
 #pragma once
 
 #include "engine.hpp"
