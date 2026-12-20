@@ -83,7 +83,7 @@ if [[ "$NIGHT" == "1" && -z "$ONLY" ]]; then
   FULL=1
   # Полные имена, а не номера: ONLY совпадает подстрокой, и "50" поймало бы 50-on-stage2-512,
   # "10" — 57-on-share100, "12" — 73-on-stage128 и т.д.
-  ONLY="00-all-off,01-all-off-b,10-all-on,11-store,12-store-idle,13-cache-pin,14-no-x4,15-all-off-m,37-on-lossless,36-eta-pb2048,38-eta-pb4096-read,39-eta-pb4096,44-readheat,45-readfill,46-pcie35,47-spin20,49-pooleveloff,50-reserve320,53-eta-nographs,54-eta-tailskipall,67-eta-threads20,68-eta-ram0,69-eta-graphs,80-eta-iq256off,87-reserve256,90-idx-mma2,94-graphs,99-all-off-c"
+  ONLY="00-all-off,01-all-off-b,10-all-on,11-store,12-store-idle,13-cache-pin,14-no-x4,15-all-off-m,37-on-lossless,36-eta-pb2048,38-eta-pb4096-read,39-eta-pb4096,44-readheat,45-readfill,46-pcie35,47-spin20,49-pooleveloff,50-reserve320,53-eta-nographs,54-eta-tailskipall,67-eta-threads20,68-eta-ram0,69-eta-graphs,80-eta-iq256off,87-reserve256,90-idx-mma2,32-attend-batch2,33-idx-mma3,94-graphs,99-all-off-c"
   # Прод не фризит кэш экспертов: ночной набор меряет прод-подобную скорость (без фриза decode ~+18%).
   # Повторы тогда дрейфуют по раскладке кэша, поэтому детерминизм в этом режиме не проверяется
   # (см. SWEEP_DET_SKIP в цикле); decode в сводке и так берётся максимумом по повторам.
@@ -327,6 +327,24 @@ VARIANTS+=("88-no-freeze|$LOSSLESS_BASE ENV:STRATA_FREEZE_EXPERTS=")
 VARIANTS+=("89-attend-batch1|$LOSSLESS_BASE --attend-batch 1")
 VARIANTS+=("90-idx-mma2|$LOSSLESS_BASE --idx-mma 2")
 VARIANTS+=("91-idx-fused|$LOSSLESS_BASE --idx-fused 1")
+# --- ветка feat/dsv4-updates (2026-12-21): два новых A/B-ядра апстрима за ручками; каждая клетка сама
+# выставляет все пины LOSSLESS_BASE (--attend-batch 0/--idx-mma 1 из базы перекрываются в спеке парой
+# «ключ значение», stale args не протекают).  Остальные изменения ветки — без ручек и работают во всех
+# клетках на новой сборке: hc_mix читает строку один раз на 2-7 строк (upstream a2274a245), pair()
+# shared-эксперта на окне 2-8 токенов (upstream 8580f4a3a), пропуск warm-up раунда драфтера со свапами
+# (upstream 9da6ae978) и in-range id вместо sentinel n_expert в route_kernel/bell (upstream 12b879958);
+# их вклад виден как сдвиг 37/80 против прошлых прогонов, отдельной клетки у них нет.
+# 32-attend-batch2: upstream fb83adb1a — внимание prompt-батча на тензорных ядрах (32 головы на блок,
+# 8 варпов, ключи по 32 через два буфера, 512 значений на голову, только fp16 KV: с --kv q8_0 падает на
+# наш путь).  Сравнивать префилл (повтор 0) с 37-on-lossless (--attend-batch 0, наш group-heads mma) и
+# 89-attend-batch1 (пары токенов); декод окно (<= 8 строк) не трогает, там разницы быть не должно.
+# 33-idx-mma3: upstream 0388ebdb8 — скорер индексатора для prompt-батча (64 головы, 16 ключей на плитку,
+# запросы hi/lo половинами); декод остаётся на нашем mma-ядре; префилл сравнивать с 90-idx-mma2 (наш mma
+# везде) и 37 (idx-mma 1).  Суммы в другом порядке (запросы половинами hi+lo): логиты и изредка пики
+# top-k могут отличаться в младших битах.
+# Запуск: ONLY="32-attend-batch2,33-idx-mma3" ./bench_sweep.sh  (обе есть в _essential, FULL=1 не нужен).
+VARIANTS+=("32-attend-batch2|$LOSSLESS_BASE --attend-batch 2")
+VARIANTS+=("33-idx-mma3|$LOSSLESS_BASE --idx-mma 3")
 # 92/93 — VRAM для кэша экспертов без потери префилла и цена компромисса.  prompt-batch 2048 держит под
 # префилл ~2.9 ГБ VRAM (rows_ = min(prompt_batch, max_context) x ~1.4 МиБ) и в декоде тоже; ctx-cap режет
 # KV-бюджет (132768 -> 871 МиБ, 32768 -> 215 МиБ), префилл не трогая.  93 — НЕ рекомендация: сколько
@@ -406,7 +424,7 @@ VARIANTS+=("95-graph-cardmo|$LOSSLESS_BASE ENV:STRATA_GRAPH_PARTS=c DEL:--no-gra
 # разговоров (11-store: включённый кэш не должен ломать запросы и ответы).  FULL=1 гоняет все варианты
 # (ночной обзор).  ONLY по-прежнему выбирает из этого списка.
 if [[ "${FULL:-0}" != "1" ]]; then
-    _essential=$'\n80-eta-iq256off\n53-eta-nographs\n44-readheat\n45-readfill\n47-spin20\n87-reserve256\n54-eta-tailskipall\n39-eta-pb4096\n36-eta-pb2048\n11-store\n'
+    _essential=$'\n80-eta-iq256off\n53-eta-nographs\n44-readheat\n45-readfill\n47-spin20\n87-reserve256\n54-eta-tailskipall\n39-eta-pb4096\n36-eta-pb2048\n11-store\n32-attend-batch2\n33-idx-mma3\n'
     keep=()
     for entry in "${VARIANTS[@]}"; do
         name="${entry%%|*}"
