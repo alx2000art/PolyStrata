@@ -2533,9 +2533,14 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
                                                                         kq8.scales);
         };
         // The queries in registers where a head has 128, 256 or 512 values and a group 4 or 8 heads.  With fewer
-        // heads a group the cache is the most of what is read and the other kernel is as fast.  A q8 key cache
-        // takes the same kernel the fp16 cache does, which reads it as Q8_0.
-        if (per % 4 == 0 && dim == 128) {
+        // heads a group the cache is the most of what is read and the other kernel is as fast.  A group of 8 or
+        // more heads (Muse-Glimmer's 32 queries on 2 KV heads) takes 8 heads at a time: a pass reads the key rows
+        // once, so 8 reads them twice where 4 read them four times (the sums are the same tree for any N:
+        // scores_sum<N>).  A q8 key cache takes the same kernel the fp16 cache does, which reads it as Q8_0.
+        if (per % 8 == 0 && dim == 128) {
+            if (kq) reg(attn_score_reg_kernel<8, 1, true>);
+            else reg(attn_score_reg_kernel<8, 1, false>);
+        } else if (per % 4 == 0 && dim == 128) {
             if (kq) reg(attn_score_reg_kernel<4, 1, true>);
             else reg(attn_score_reg_kernel<4, 1, false>);
         } else if (per % 8 == 0 && dim == 256) {
