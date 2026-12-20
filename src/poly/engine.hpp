@@ -93,7 +93,8 @@ struct Options {
                                   ///< follow() brings its busiest experts in over cached ones the answer uses
                                   ///< less (--read-heat 0: the counts leave the cache alone, as before)
     int attend_batch = 1;         ///< DeepSeek V4's attention takes two tokens a block, the two raw windows' union
-                                  ///< staged once (--attend-batch); 0: a token a block
+                                  ///< staged once (--attend-batch); 0: a token a block; 2: the upstream tensor-core
+                                  ///< batch kernel (32 heads a block, 512-value heads, no q8 cache; an A/B)
     int group_heads = 16;         ///< the heads attend_rows_kernel's block takes: 16, or 8 as the kernel first
                                   ///< was (--group-heads; a pair of tokens is always 16)
     int q8_dequant = 1;           ///< with --kv q8_0: the packed half2 dequant of a staged key row; 0: a value
@@ -104,7 +105,8 @@ struct Options {
                                   ///< the mma at the prompt batches too - the default, the scalar score kernel
                                   ///< is smem-bound (two shared loads a multiply) and its segment costs 17 ms a
                                   ///< call at a 26k prompt against the mma's 1.3; 1 keeps the mma at the decode
-                                  ///< windows' shapes only, 0: the scalar kernel everywhere
+                                  ///< windows' shapes only, 0: the scalar kernel everywhere, 3: the upstream batch
+                                  ///< kernel (64 heads, a prompt batch; deepseek4.cpp maps it to 2 for the call)
     int idx_fused = 0;            ///< the indexer's score and select in one kernel, the scores held in shared
                                   ///< memory and never written to HBM (--idx-fused; a token past position 32k
                                   ///< keeps the two-kernel path, its scores would not fit); 0: the two kernels
