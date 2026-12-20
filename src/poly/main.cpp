@@ -605,10 +605,14 @@ struct Session {
                 // выбором модели, а не предложением головы
                 const bool blocks = engine.drafts() && !Engine::eagle_taps_only() && room &&
                                     !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
+                const int64_t round_swaps0 = engine.stats().swapped_experts;
                 const bool ask = guesses.begin(blocks, policy);
-                // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
+                // the round's time, as the policy counts it: a window of `in` tokens wrote n of them.  A round that
+                // swapped cold experts into VRAM (warm-up churn) is not measured: the swap's cost would pollute
+                // ms_[t] and the gate as if it were the window's (upstream 9da6ae978).
                 const auto count = [&](int in, int n) {
-                    return guesses.end(in, n, ms_since(round), engine.took_record());
+                    const bool warmup = engine.stats().swapped_experts > round_swaps0;
+                    return guesses.end(in, n, ms_since(round), engine.took_record(), warmup);
                 };
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 if (ask) {

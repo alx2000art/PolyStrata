@@ -122,9 +122,11 @@ public:
     }
 
     /// The round is over: a window of t tokens wrote `wrote` of them in `ms`.  Returns the time as it counts,
-    /// which is the policy's too: none for a round that recorded launches, which took many rounds' time.
-    double end(int t, int wrote, double ms, bool recorded) {
-        if (recorded) return 0.0;
+    /// which is the policy's too: none for a round that recorded launches, or that swapped cold experts into
+    /// VRAM (warm-up churn: that round took many rounds' time and would pollute ms_[t] or trip the gate; upstream
+    /// 9da6ae978).
+    double end(int t, int wrote, double ms, bool recorded, bool warmup = false) {
+        if (recorded || warmup) return 0.0;
         t = std::clamp(t, 1, spec::DraftPolicy::kMaxT);
         if (knows(t)) ms = std::min(ms, 2.0 * ms_[t]);
         ms_[t] = knows(t) ? ms_[t] + 0.1 * (ms - ms_[t]) : ms;
