@@ -21,10 +21,12 @@ a second machine, a Windows laptop whose card has 8 GB.
 | MiniCPM-V 4.7 35B-A3B | `qwen35moe` | `strata-poly` | OpenBMB Q4_K_M, mix_q3gud_im and Q6_K, 15.5 to 28.5 GB | none: it answers one token at a time |
 | DeepSeek V4 Flash | `deepseek4` | `strata-poly` | Unsloth UD-IQ2_XXS, three files, 90.9 GB | repeats only: its draft model is not run yet |
 | LFM2.5-24B-A2B | `lfm2moe` | `strata-poly` | Unsloth UD-Q4_K_XL, UD-Q3_K_XL, UD-Q6_K_XL and Q8_0, Liquid AI QAD-Q4_0, 10.9 to 25.5 GB | repeats only: there is no draft model |
+| Muse-Glimmer 1.5 30B | `muse-glimmer` | `strata-poly` | not run on a card yet: mradermacher Q2_K to Q8_0, [MUSE_GLIMMER.md](MUSE_GLIMMER.md) | repeats only: there is no draft block |
 
 `strata` is the first engine and runs Qwen3.8 only; nothing in it changed. `strata-poly` is the engine that reads a
-GGUF in place, and it now has four architectures. It was called `strata-glm`, after its first model; an install
-from then keeps its engine and moves to the new name the next time setup updates it.
+GGUF in place, and it now has six architectures (Muse-Glimmer is the first dense one). It was called `strata-glm`,
+after its first model; an install from then keeps its engine and moves to the new name the next time setup updates
+it.
 
 The optional CUDA [GDN prefill adapter](DETAILS.md#strata-poly-chunked-gdn-prefill) uses
 `STRATA_GDN_MMA=1` for eligible Qwen35 reads. It is off by default; that section lists its shape and device limits.
