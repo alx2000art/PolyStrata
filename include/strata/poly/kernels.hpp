@@ -369,8 +369,8 @@ struct ExpertBell {
 /// A call's picks ids[0..n * n_used) with weights w at layer `layer`: the ones whose slots[] entry is null, at a
 /// place (k % n_used) under skip_from, go into the bell, the input rows (n * n floats) into hx, and the bell
 /// rings (seq[0] counts the rings; seq[1] is this one, or 0 when there is none).  One block.  CUDA only.
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
-               const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream);
+void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
 /// uses[id] += 1 for every pick of ids[0..rr): the card's routing, counted where the host's route() would have

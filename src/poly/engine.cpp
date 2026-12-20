@@ -3527,8 +3527,8 @@ bool Engine::moe_card(Layer& L, int il, int n) {
             return false;
         }
         count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
-        bell_ring(table, d_ids_, d_wts_, n_used_, opt_.tail_skip > 0 ? opt_.tail_skip : n_used_, il, xn_, h_x_,
-                  n_embd_ * n, h_bell_, d_bell_seq_, st_);
+        bell_ring(table, d_ids_, d_wts_, n_expert_, n_used_, opt_.tail_skip > 0 ? opt_.tail_skip : n_used_, il, xn_,
+                  h_x_, n_embd_ * n, h_bell_, d_bell_seq_, st_);
         table = d_zslots_ + (size_t) il * n_expert_;
     } else if (!route_card(il, n, d_ids_, d_wts_)) {   // the non-bell path routes as it did
         refused("route_card");

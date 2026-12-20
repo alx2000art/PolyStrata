@@ -1010,14 +1010,24 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             if (b > best || (b == best && a < at)) best = b, at = a;
         }
         float pw = 0.0f;
+        if (at < n_expert) {
 #pragma unroll
-        for (int k = 0; k < PER; ++k)
-            if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
-        pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            for (int k = 0; k < PER; ++k)
+                if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
+            pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+        }
         sum += pw;
         if (lane == j) mine = pw, my_id = at;
     }
     if (lane >= n_used) return;
+    // A degenerate row (all logits -inf or NaN) leaves my_id at the sentinel n_expert: emit in-range id 0 with
+    // zero weight so neither escale[] nor any downstream GPU/host table (d_zslots_, bell, moe_rows) reads OOB.
+    // (upstream 12b879958)
+    if (my_id < 0 || my_id >= n_expert) {
+        ids[size_t(row) * n_used + lane] = 0;
+        w[size_t(row) * n_used + lane] = 0.0f;
+        return;
+    }
     float v = mine;
     if (norm) v /= fmaxf(sum, 6.103515625e-5f);   // the floor ggml's MoE graph puts under the gate sum
     if (escale) v *= escale[my_id];
@@ -2837,18 +2847,20 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
 // zeros), and the host's workers compute the misses while the card works.  The card waits for the answer only
 // in bell_add, where the misses' sum joins its own.
 __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
-                                 const float* __restrict__ w, int n_used, int skip_from, int layer,
+                                 const float* __restrict__ w, int n_expert, int n_used, int skip_from, int layer,
                                  const float* __restrict__ x, float* hx, int n, ExpertBell* bell, uint32_t* seq) {
     __shared__ int jobs;
     if (threadIdx.x == 0) {
         int j = 0;
-        for (int k = 0; k < n * n_used && j < kBellJobs; ++k)
-            if (!slots[ids[k]] && k % n_used < skip_from) {   // the place within its token under --tail-skip
-                bell->e[j] = ids[k];
+        for (int k = 0; k < n * n_used && j < kBellJobs; ++k) {
+            const int e = ids[k];   // a pick outside the range (a degenerate row's sentinel) rings nothing (12b879958)
+            if (e >= 0 && e < n_expert && !slots[e] && k % n_used < skip_from) {   // under --tail-skip, the place
+                bell->e[j] = e;
                 bell->row[j] = k / n_used;
                 bell->w[j] = w[k];
                 ++j;
             }
+        }
         jobs = j;
     }
     __syncthreads();
@@ -2891,9 +2903,10 @@ __global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restri
     for (int i = threadIdx.x; i < total; i += blockDim.x) acc[i] += *(volatile const float*) (from + i);
 }
 
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
-               const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream) {
-    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_used, skip_from, layer, x, hx, n, bell, seq);
+void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream) {
+    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, layer, x, hx, n, bell,
+                                               seq);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring: ") + cudaGetErrorString(e));
 }
