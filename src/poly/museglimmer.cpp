@@ -1,0 +1,366 @@
+// src/poly/museglimmer.cpp - the layers of Muse-Glimmer 1.5 30B.  The reference for the math is llama.cpp's
+// muse-glimmer graph (src/models/muse-glimmer.cpp).
+#include "museglimmer.hpp"
+
+#include "runtime.hpp"
+#include "strata/poly/kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+namespace strata::poly {
+namespace {
+
+// llama.cpp's post_norm_eps: the post-attention and post-FFN norms use it, not the model's RMS epsilon.
+constexpr float kPostNormEps = 1e-8f;
+constexpr size_t kScoreFloats = size_t(16) << 20;   // the attention's scores of the tokens it takes at a time
+
+}  // namespace
+
+void MuseGlimmer::begin_pass() {
+    blocks_.assign(layers_.size(), Block{});
+}
+
+void MuseGlimmer::load_geometry() {
+    load_shape();
+    auto find = [&](const char* key) { return meta_in(*gg_, key); };
+    auto need = [](bool ok, const char* what) {
+        if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
+    };
+    auto must = [&](const char* key) -> const MetaValue& {
+        const MetaValue* v = find(key);
+        need(v != nullptr, key);
+        return *v;
+    };
+    gelu_ = false;   // the FFN is SwiGLU: silu(gate) * up
+    n_head_ = shape_i("attention.head_count");
+    n_kv_ = shape_i("attention.head_count_kv");
+    head_dim_ = shape_i("attention.key_length");
+    need(shape_i("attention.value_length") == head_dim_, "the attention's keys and values differ in length");
+    need(n_head_ > 0 && n_head_ <= 256 && n_kv_ > 0 && n_head_ % n_kv_ == 0,
+         "bad attention.head_count or head_count_kv");
+    need(head_dim_ > 0 && head_dim_ % 2 == 0 && head_dim_ <= 256, "bad attention.key_length");
+    n_rot_ = head_dim_;
+    window_ = shape_i("attention.sliding_window");
+    need(window_ > 0, "bad attention.sliding_window");
+    base_full_ = shape_f("rope.freq_base");
+    const MetaValue* base_swa = find("rope.freq_base_swa");
+    base_swa_ = base_swa ? (float) base_swa->f : base_full_;
+    const MetaValue* cap = find("final_logit_softcapping");
+    softcap_ = cap ? (float) cap->f : 0.f;
+    const MetaValue* ls = find("logit_scale");
+    logit_scale_ = ls ? (float) ls->f : 1.f;
+
+    // the sliding-window pattern: a value a layer (1: the layer attends a window), or a period repeated with the
+    // last layer of each period the full one (llama.cpp's set_swa_pattern)
+    const MetaValue& pattern = must("attention.sliding_window_pattern");
+    swa_.assign((size_t) n_layer_, 0);
+    if (pattern.type == MetaType::ARRAY) {
+        need(pattern.items.size() >= (size_t) n_layer_,
+             "attention.sliding_window_pattern has no value for every layer");
+        for (int il = 0; il < n_layer_; ++il) swa_[(size_t) il] = pattern.items[(size_t) il].u != 0;
+    } else {
+        const int period = (int) pattern.u;
+        need(period > 0, "bad attention.sliding_window_pattern");
+        for (int il = 0; il < n_layer_; ++il) swa_[(size_t) il] = (il + 1) % period != 0;
+    }
+
+    n_ff_ = shape_i("feed_forward_length");
+    need(n_ff_ > 0 && n_ff_ % 32 == 0, "bad feed_forward_length");
+
+    // SwiGLU has no limits to clamp to
+    clamp_exp_.assign((size_t) n_layer_, INFINITY);
+    clamp_shexp_ = clamp_exp_;
+}
+
+void MuseGlimmer::load_layer(int il) {
+    Layer& L = layers_[(size_t) il];
+    Block& B = blocks_[(size_t) il];
+    auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
+    auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
+    B.swa = swa_[(size_t) il] != 0;
+    B.theta_scale = std::pow(B.swa ? base_swa_ : base_full_, -2.f / (float) n_rot_);
+    L.fixed = true;   // the attention's launches read the position on the card when they are recorded
+
+    L.attn_norm = f32("attn_norm.weight", n_embd_);
+    B.wq = mat("attn_q.weight", n_embd_, (int64_t) n_head_ * head_dim_);
+    B.wk = mat("attn_k.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
+    B.wv = mat("attn_v.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
+    B.wo = mat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
+    B.q_norm = f32("attn_q_norm.weight", head_dim_);
+    B.k_norm = f32("attn_k_norm.weight", head_dim_);
+    B.gate = mat("attn_gate.weight", n_embd_, (int64_t) n_head_ * head_dim_);
+    B.post_attn = f32("post_attention_norm.weight", n_embd_);
+
+    L.ffn_norm = f32("ffn_norm.weight", n_embd_);
+    B.ffn_gate = mat("ffn_gate.weight", n_embd_, n_ff_);
+    B.ffn_up = mat("ffn_up.weight", n_embd_, n_ff_);
+    B.ffn_down = mat("ffn_down.weight", n_ff_, n_embd_);
+    B.post_ffn = f32("post_ffw_norm.weight", n_embd_);
+}
+
+int MuseGlimmer::widest() const { return std::max(n_embd_, n_ff_); }
+
+// The caches: a full layer keeps a row a position, a window layer a ring of the rows a call can read.
+void MuseGlimmer::alloc_caches() {
+    ring_ = std::min(opt_.max_context, window_ + rows_);
+    keep_ = std::min(window_, ring_);
+    size_t rings = 0;   // a window layer's rows are a ring, whatever the sequence's length
+    for (const Block& B : blocks_)
+        if (B.swa) rings += 2 * (size_t) ring_ * (size_t) n_kv_ * head_dim_;
+    uint16_t* kv = rings ? (uint16_t*) seq_alloc(rings * sizeof(uint16_t), "the attention cache") : nullptr;
+    for (int il = 0; il < (int) blocks_.size(); ++il) {
+        Block& B = blocks_[(size_t) il];
+        if (!runs(il)) continue;
+        const size_t row = (size_t) n_kv_ * head_dim_;
+        if (B.swa) {
+            B.keys = kv;
+            kv += (size_t) ring_ * row;
+            B.vals = kv;
+            kv += (size_t) ring_ * row;
+        } else {
+            B.keys = (uint16_t*) kv_alloc(row * sizeof(uint16_t), 1);
+            B.vals = (uint16_t*) kv_alloc(row * sizeof(uint16_t), 1);
+        }
+    }
+    chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), 1, (size_t) rows_);
+}
+
+// Per-token buffers hold rows_ tokens, row after row.
+void MuseGlimmer::assign_scratch() {
+    const size_t n = (size_t) rows_, hq = n * (size_t) n_head_ * head_dim_, kv = n * (size_t) n_kv_ * head_dim_;
+    qraw_ = fbuf(hq);
+    q_ = fbuf(hq);
+    kraw_ = fbuf(kv);
+    k_ = fbuf(kv);
+    v_ = fbuf(kv);
+    att_ = fbuf(hq);
+    score_ = fbuf((size_t) chunk_ * n_head_ * opt_.max_context);
+    if (rows_ >= kStageRows) awork_ = fbuf(hq + hq / 2 + 1 + 3 * n * n_head_);   // a prompt batch's attention
+}
+
+// The last keep_ positions before `pos` as runs of a ring's rows: f(the run's place among the keep_, its first
+// ring row, its rows).  A position before the sequence's start has no run.
+template <class F>
+void MuseGlimmer::window_runs(int64_t pos, F&& f) const {
+    for (int64_t p = std::max<int64_t>(0, pos - keep_); p < pos;) {
+        const int64_t at = p % ring_, m = std::min<int64_t>(pos - p, ring_ - at);
+        f((size_t) (p - (pos - keep_)), (size_t) at, (size_t) m);
+        p += m;
+    }
+}
+
+// What a window layer has of the sequence: the rows the next token attends.
+size_t MuseGlimmer::extra_bytes() const {
+    size_t b = 0;
+    for (const Block& B : blocks_)
+        if (B.swa) b += 2 * (size_t) keep_ * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+    return b;
+}
+
+// A window layer's rows, behind the recurrent state (which this architecture has none of) and the window layers
+// before it.
+void MuseGlimmer::save_layer(int il, int64_t pos, uint8_t* dst) {
+    if (!blocks_[(size_t) il].swa) return;
+    dst += state_n_ * sizeof(float);
+    for (int j = 0; j < il; ++j) {
+        const Block& B = blocks_[(size_t) j];
+        if (B.swa) dst += 2 * (size_t) keep_ * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+    }
+    const Block& B = blocks_[(size_t) il];
+    const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+    for (const uint16_t* cache : {B.keys, B.vals}) {
+        std::memset(dst, 0, (size_t) keep_ * row);   // the places of positions before the sequence's start
+        window_runs(pos, [&](size_t slot, size_t at, size_t m) {
+            ck(cudaMemcpy(dst + slot * row, (const uint8_t*) cache + at * row, m * row, cudaMemcpyDeviceToHost),
+               "save state");
+        });
+        dst += (size_t) keep_ * row;
+    }
+}
+
+void MuseGlimmer::load_extra(const uint8_t* src, int64_t pos) {
+    for (const Block& B : blocks_) {
+        if (!B.swa) continue;
+        const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+        for (uint16_t* cache : {B.keys, B.vals}) {
+            window_runs(pos, [&](size_t slot, size_t at, size_t m) {
+                ck(cudaMemcpy((uint8_t*) cache + at * row, src + slot * row, m * row, cudaMemcpyHostToDevice),
+                   "load state");
+            });
+            src += (size_t) keep_ * row;
+        }
+    }
+}
+
+// The recordings of a full layer's head are numbered by the rows they are sized for; a window layer's never
+// reads more than its window.
+int MuseGlimmer::head_key(int il, int n) const { return swa_[(size_t) il] ? 0 : room_key(n); }
+
+// A sequence's rows are the full layers': a window layer's are part of its state (save_layer()).
+size_t MuseGlimmer::card_row_bytes() const {
+    size_t b = 0;
+    for (const Block& B : blocks_)
+        if (!B.swa) b += 2 * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+    return b;
+}
+
+void MuseGlimmer::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
+    if (first < 0 || n < 0 || first + n > opt_.max_context)
+        throw std::logic_error("save_rows: the rows are outside the context");
+    ck(cudaStreamSynchronize(cs(st_)), "save rows");
+    const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t), bytes = (size_t) n * row;
+    for (const Block& B : blocks_) {
+        if (B.swa || bytes == 0) continue;
+        for (const uint16_t* cache : {B.keys, B.vals}) {
+            ck(cudaMemcpy(dst, (const uint8_t*) cache + (size_t) first * row, bytes, cudaMemcpyDeviceToHost),
+               "save rows");
+            dst += bytes;
+        }
+    }
+}
+
+void MuseGlimmer::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+    if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
+        throw std::logic_error("load_rows: the rows are outside what was saved");
+    cover(first + n);
+    ck(cudaStreamSynchronize(cs(st_)), "load rows");
+    const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t), bytes = (size_t) n * row;
+    for (const Block& B : blocks_) {
+        if (B.swa || bytes == 0) continue;
+        for (uint16_t* cache : {B.keys, B.vals}) {
+            ck(cudaMemcpy((uint8_t*) cache + (size_t) first * row, src + (size_t) (first - from) * row, bytes,
+                          cudaMemcpyHostToDevice),
+               "load rows");
+            src += (size_t) count * row;
+        }
+    }
+}
+
+// n tokens' rows from position `pos` into a layer's cache.  A ring's rows may end and go on from its start.  A
+// recorded launch stores them from the position at_ holds when it runs.
+void MuseGlimmer::store(const float* x, uint16_t* cache, const Block& B, int64_t pos, int n) {
+    const int width = n_kv_ * head_dim_;
+    if (recording_) return store_f16_at(x, cache, width, at_, n, B.swa ? ring_ : 0, st_);
+    if (!B.swa) return store_f16(x, cache, width, pos, n, st_);
+    const int at = (int) (pos % ring_), head = std::min(n, ring_ - at);
+    store_f16(x, cache, width, at, head, st_);
+    if (head < n) store_f16(x + (size_t) head * width, cache, width, 0, n - head, st_);
+}
+
+// Queries and keys are normed a head and turned by the position in the consecutive-pair layout; the values are
+// stored as they are.  The attention output is multiplied by sigmoid(attn_gate . attn_in) before the output
+// projection.
+void MuseGlimmer::attn(Block& B, int64_t pos, int n) {
+    if (rows_of_) return attn_rows(B, n);
+    const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
+    lin(B.wq, xn_, qraw_, n, xq_);
+    head_norm_rope_pairs(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, B.theta_scale, pos, n,
+                         rms_eps_, st_, at);
+    lin(B.wk, xn_, kraw_, n, xq_);
+    head_norm_rope_pairs(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, B.theta_scale, pos, n,
+                         rms_eps_, st_, at);
+    lin(B.wv, xn_, v_, n, xq_);
+    lin(B.gate, xn_, g_, n, xq_);   // the gate reads the pre-attention normed input
+    store(k_, B.keys, B, pos, n);
+    store(v_, B.vals, B, pos, n);
+    const float scale = 1.f / std::sqrt((float) head_dim_);
+    const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
+    // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company
+    if (n >= kStageRows)
+        attend_batch(blas_, q_, B.keys, B.vals, pos, n, score_, (size_t) chunk_ * n_head_ * opt_.max_context, awork_,
+                     att_, head_dim_, n_head_, n_kv_, scale, st_, window, ring, false);
+    else
+        attend(q_, B.keys, B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, scale, st_, window, ring,
+               false, at, !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n));
+    mul_sigmoid(att_, g_, n_head_ * head_dim_, n, n_head_ * head_dim_, false, st_);
+    lin(B.wo, att_, ao_, n);
+}
+
+// step()'s rows, each of its own sequence: the products for all of them at once, and a row at a time the turn (it
+// takes one position and counts on from it), the stored keys and values and the attention, in the row's sequence.
+void MuseGlimmer::attn_rows(Block& B, int n) {
+    lin(B.wq, xn_, qraw_, n, xq_);
+    lin(B.wk, xn_, kraw_, n, xq_);
+    lin(B.wv, xn_, v_, n, xq_);
+    lin(B.gate, xn_, g_, n, xq_);
+    const float scale = 1.f / std::sqrt((float) head_dim_);
+    const size_t hq = (size_t) n_head_ * head_dim_, kv = (size_t) n_kv_ * head_dim_;
+    const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
+    for (int i = 0; i < n; ++i) {
+        const Row& r = rows_of_[i];
+        const long long* ai = at_ + 2 * i;
+        head_norm_rope_pairs(qraw_ + i * hq, head_dim_, fp(B.q_norm), q_ + i * hq, head_dim_, n_head_, n_rot_,
+                             B.theta_scale, 0, 1, rms_eps_, st_, ai);
+        head_norm_rope_pairs(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, n_rot_,
+                             B.theta_scale, 0, 1, rms_eps_, st_, ai);
+        uint16_t* kc = (uint16_t*) seq_buf(r.seq, B.keys);
+        uint16_t* vc = (uint16_t*) seq_buf(r.seq, B.vals);
+        store_f16_at(k_ + i * kv, kc, (int) kv, ai, 1, ring, st_);
+        store_f16_at(v_ + i * kv, vc, (int) kv, ai, 1, ring, st_);
+        const int64_t keep = pos_;
+        pos_ = r.pos;
+        const int sized = B.swa ? std::min(window_, opt_.max_context) : room(1);
+        pos_ = keep;
+        attend(q_ + i * hq, kc, vc, r.pos, 1, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
+               window, ring, false, ai, sized);
+    }
+    mul_sigmoid(att_, g_, (int) hq, n, (int) hq, false, st_);
+    lin(B.wo, att_, ao_, n);
+}
+
+// A layer from its input to its end: the pre-attention norm and attention, the post-attention norm and residual
+// sum, the pre-FFN norm and dense SwiGLU FFN, the post-FFN norm and residual sum.  The model's layers have no
+// routed experts, so layer_tail() has nothing left to do.
+void MuseGlimmer::layer_head(Layer& L, int il, int n) {
+    Block& B = blocks_[(size_t) il];
+    const int all = n * n_embd_;
+    if (il == 0) {
+        // llama.cpp normalizes the token embeddings (RMS, no weight) before the first layer
+        rms_norm(r_, nullptr, cur_, n_embd_, n, rms_eps_, st_);
+        axpy(cur_, 1.f, r_, all, false, st_);
+    }
+    rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    kernels::native_quantize_q8_1(xn_, xq_, all, 1, st_);
+    dbg("attn_in", il, xn_, n_embd_);
+    attn(B, pos_, n);
+    rms_norm(ao_, fp(B.post_attn), cur_, n_embd_, n, kPostNormEps, st_);
+    dbg("attn", il, cur_, n_embd_);
+    axpy(cur_, 1.f, r_, all, true, st_);
+
+    rms_norm(r_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    kernels::native_quantize_q8_1(xn_, xq_, all, 1, st_);
+    dbg("ffn_in", il, xn_, n_embd_);
+    lin(B.ffn_gate, xn_, g_, n, xq_);
+    lin(B.ffn_up, xn_, u_, n, xq_);
+    swiglu_clamp(g_, u_, h_, n * n_ff_, INFINITY, st_);
+    lin(B.ffn_down, h_, fo_, n);
+    rms_norm(fo_, fp(B.post_ffn), cur_, n_embd_, n, kPostNormEps, st_);
+    dbg("ffn", il, cur_, n_embd_);
+    axpy(cur_, 1.f, r_, all, true, st_);
+}
+
+void MuseGlimmer::layer_tail(Layer&, int, int) {}
+
+void MuseGlimmer::output_rows(int first, int rows, float* h) {
+    rms_norm(r_ + (size_t) first * n_embd_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
+}
+
+// The output multiplier, then the tanh soft cap of the logits (llama.cpp: scale, then softcap).
+void MuseGlimmer::finish_logits(float* logits, int rows) {
+    const size_t n = (size_t) rows * n_vocab_;
+    if (logit_scale_ != 1.f) axpy(logits, logit_scale_, logits, (int) n, false, st_);
+    if (softcap_ > 0.f) softcap(logits, n, softcap_, st_);
+}
+
+// A dense model: no routed experts, so the router hooks are never called.
+void MuseGlimmer::route(int, const float*, int32_t, int*, float*, float*) const {
+    throw std::logic_error("muse-glimmer has no routed experts");
+}
+
+void MuseGlimmer::moe_shared(const Layer&, int, int) {}
+
+}  // namespace strata::poly

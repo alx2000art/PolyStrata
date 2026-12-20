@@ -1074,6 +1074,33 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
     }
 }
 
+// One block per head and token, as head_norm_rope_kernel's, with the rotation on consecutive pairs (2j, 2j + 1):
+// ggml's rope_norm layout.  With `at`, the first token's position is what the card holds there when the launch runs.
+__global__ void head_norm_rope_pairs_kernel(const float* __restrict__ x, int x_stride, const float* __restrict__ w,
+                                            float* __restrict__ y, int dim, int heads, int n_rot, float theta_scale,
+                                            long long pos, float eps, const long long* __restrict__ at) {
+    __shared__ float part[8];
+    const float* xr = x + size_t(blockIdx.x) * x_stride;
+    float* yr = y + size_t(blockIdx.x) * dim;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
+    ss = block_sum(ss, part);
+    const float scale = 1.0f / sqrtf(ss / float(dim) + eps);
+    const int tok = blockIdx.x / heads;
+    const float own = float((at ? *at : pos) + tok);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        if (i >= n_rot) {
+            yr[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
+            continue;
+        }
+        const int j = i & ~1;   // the pair's first value
+        const float theta = own * powf(theta_scale, float(j / 2));
+        const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
+        const float x1 = w ? xr[j + 1] * scale * w[j + 1] : xr[j + 1] * scale;
+        yr[i] = i == j ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
+    }
+}
+
 // The rows the token at position p attends: how many, and the first of them.  They end at its own row, or at row
 // `last` when that is given: the tokens of the call then see each other.
 __device__ __forceinline__ int attn_rows(long long p, int window, long long last, long long* lo) {
@@ -2511,6 +2538,12 @@ void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int 
                     const int32_t* axes, int sections, const long long* at) {
     head_norm_rope_kernel<<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
         x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long) pos, eps, axes, sections, at);
+}
+
+void head_norm_rope_pairs(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
+                          float theta_scale, int64_t pos, int rows, float eps, void* stream, const long long* at) {
+    head_norm_rope_pairs_kernel<<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
+        x, x_stride, w, y, dim, heads, n_rot, theta_scale, (long long) pos, eps, at);
 }
 
 void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows, float* score,

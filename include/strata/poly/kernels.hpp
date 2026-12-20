@@ -171,6 +171,14 @@ void add_bias(const float* b, float* acc, int n, int rows, void* stream);
 void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                     float theta_scale, int64_t pos, int rows, float eps, void* stream, const float* freq = nullptr,
                     const int32_t* axes = nullptr, int sections = 1, const long long* at = nullptr);
+/// The same norm, then ggml's rotary embedding in the normal pairing: value 2j goes with value 2j + 1, and the
+/// pair turns by position * theta_scale^j.  This is the layout llama.cpp's rope_norm reads (and the one
+/// Muse-Glimmer's files carry: its converter unpermutes the HF rotate_half layout to consecutive pairs).  n_rot is
+/// even and at most dim; the values past it are only normed.  With `at`, the first token's position is what the
+/// card holds there when the launch runs, as head_norm_rope's.
+void head_norm_rope_pairs(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
+                          float theta_scale, int64_t pos, int rows, float eps, void* stream,
+                          const long long* at = nullptr);
 /// An attention cache stored as ggml Q8_0: a row is `n` int8 codes and `n / 32` fp16 scales with
 /// `n = kv_heads * dim`, row-major (`codes[row * n + blk * 32 + j]`, `scales[row * (n / 32) + blk]`).
 /// A q8 read is active wherever `codes` is not null.  The value a block holds is
