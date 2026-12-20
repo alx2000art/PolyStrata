@@ -82,6 +82,12 @@ With the server, a run config `muse.json`:
 
 and `python serve/server.py --engine strata --config muse.json --port 8095`.
 
+The server reads the model's own reply format: the prompt ends on `<|start|>assistant` and the model writes
+` to=self<|message|>` reasoning `<|eom|>` then `<|start|>assistant to=user<|message|>` answer `<|eot|>`.  The
+`to=self` message is `reasoning_content`, `to=user` / `to=commentary` is `content`, and `<|eot|>` ends the turn
+(the server's stop token).  The thinking budget's wrap-up closes the `to=self` message with
+`<|eom|><|start|>assistant to=user<|message|>`.
+
 ## Limits
 
 - Text only: the `mmproj` vision encoder is not read.
@@ -90,3 +96,4 @@ and `python serve/server.py --engine strata --config muse.json --port 8095`.
 - `--kv q8_0` is not wired for this architecture (fp16 caches only).
 - The dense weights cannot be split with the CPU: a file whose arena does not fit VRAM is refused at load with
   "no VRAM for the dense weights".
+- Tool calls (`<atem:function_calls>`) are not parsed yet: they come out as text.

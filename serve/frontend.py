@@ -715,6 +715,14 @@ THINK_END = "</think>"
 CALL_START = "<tool_call>"
 CALL_END = "</tool_call>"
 
+# Muse-Glimmer (the "muse" call format, the llama4 tokenizer): the prompt ends on <|start|>assistant and the model
+# writes its messages itself as the template renders them: " to=self<|message|>" reasoning "<|eom|>"
+# "<|start|>assistant to=user<|message|>" answer "<|eot|>".  A message's header ends at <|message|>; to=self is
+# the private reasoning, to=user and to=commentary the visible text; <|eom|> ends a message and <|eot|> the turn
+# (the server's stop token, never fed to the parser).
+MUSE_MSG = "<|message|>"
+MUSE_MSG_END = "<|eom|>"
+
 
 PARAM_END = "</parameter>"
 FUNC_START = "<function="
@@ -1198,6 +1206,10 @@ class OutputParser:
         # (an empty one, after a tool's answer): it is read either way
         self.opening = bool(self.think_open) and not opened
         self.state = "reasoning" if thinking and (opened or not self.think_open) else "content"
+        # Muse-Glimmer's own message headers (see MUSE_MSG): "head" reads one, then "reasoning" or "content" runs
+        # to its <|eom|>
+        self.muse = call_format == "muse"
+        self.muse_state = "head"
         self.buf = ""
         # newlines the answer starts with are dropped: LFM2 writes one after the </think> its prompt ends on
         self.lead = self.state == "content"
@@ -1501,8 +1513,48 @@ class OutputParser:
                 start = text.find(tag[0], start + 1)
         return best
 
+    def _muse_feed(self) -> list[Event]:
+        """Muse-Glimmer's messages: a header ending in <|message|> (to=self: reasoning; to=user or to=commentary:
+        the visible text), then the text to <|eom|>.  The turn's <|eot|> is the server's stop token and never
+        reaches the parser; the reply may hold several messages (commentary, then user)."""
+        out: list[Event] = []
+        while self.buf:
+            if self.muse_state == "head":
+                i = self.buf.find(MUSE_MSG)
+                if i < 0:
+                    # a header still arriving: hold a partial <|message|>; text with no header in sight (a model
+                    # that wrote no header) is read as the answer
+                    keep = self._hold(self.buf, (MUSE_MSG,))
+                    if len(self.buf) - keep > 64:
+                        self.muse_state = self.state = "content"
+                        out.append(Event("content", self._track(self.buf[:len(self.buf) - keep])))
+                        self.buf = self.buf[len(self.buf) - keep:]
+                    return out
+                header = self.buf[:i]
+                self.buf = self.buf[i + len(MUSE_MSG):]
+                if "to=self" in header:
+                    self.muse_state, self.state = "reasoning", "reasoning"
+                else:
+                    self.muse_state, self.state = "content", "content"
+                continue
+            kind = self.muse_state
+            i = self.buf.find(MUSE_MSG_END)
+            if i < 0:
+                keep = self._hold(self.buf, (MUSE_MSG_END,))
+                if len(self.buf) > keep:
+                    out.append(Event(kind, self._track(self.buf[:len(self.buf) - keep])))
+                    self.buf = self.buf[len(self.buf) - keep:]
+                return out
+            if i:
+                out.append(Event(kind, self._track(self.buf[:i])))
+            self.buf = self.buf[i + len(MUSE_MSG_END):]
+            self.muse_state = "head"
+        return out
+
     def feed(self, delta: str) -> list[Event]:
         self.buf += delta
+        if self.muse:
+            return self._muse_feed()
         out: list[Event] = []
         while True:
             if self.state == "rcall":
@@ -1769,6 +1821,13 @@ class OutputParser:
         how the turn ended: calls waiting from the reasoning become real calls only on a natural stop (None = stop);
         a turn cut by max tokens (or cancelled, or failed) keeps them as reasoning text (#1058)."""
         out = []
+        if self.muse:
+            if self.buf:
+                kind = self.muse_state if self.muse_state != "head" else \
+                    ("reasoning" if self.state == "reasoning" else "content")
+                out.append(Event(kind, self._track(self.buf)))
+                self.buf = ""
+            return out
         if self.pending:
             out += self._release(reason in (None, "stop") and self.state == "reasoning" and not self.buf)
         if self.state == "call" and self.bare and function_end(self.buf) >= 0:
