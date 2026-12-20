@@ -204,6 +204,36 @@ __global__ void hc_mix_kernel(const float* __restrict__ r, const float* __restri
     if (threadIdx.x == 0) mix[o] = acc;
 }
 
+// hc_mix_kernel for a batch, a block a row (upstream a2274a245): a thread reads its values of the row once for
+// all the row's mixes, where hc_mix_kernel read the row once for each of its n_mix + 1 sums.  A thread's sum of a
+// mix takes its values in the order hc_mix_kernel's did, with as many threads (sum_threads(n) == 1024), and the
+// block's sum of those goes the same way, so each mix is hc_mix_kernel's to the bit.  hc_mix() takes it for 2 to
+// 7 rows; 8 rows and more go through hc_mix_gemm_kernel.
+constexpr int MIX_MOST = 24;
+
+__global__ void __launch_bounds__(1024) hc_mix_rows_kernel(const float* __restrict__ r, const float* __restrict__ fn,
+                                                           float* __restrict__ mix, int n, int n_mix) {
+    __shared__ float part[32];
+    r += size_t(blockIdx.x) * n;
+    mix += size_t(blockIdx.x) * (n_mix + 1);
+    float acc[MIX_MOST + 1];
+#pragma unroll
+    for (int o = 0; o <= MIX_MOST; ++o) acc[o] = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = r[i];
+#pragma unroll
+        for (int o = 0; o < MIX_MOST; ++o)
+            if (o < n_mix) acc[o] += fn[size_t(o) * n + i] * v;
+        acc[MIX_MOST] += v * v;
+    }
+#pragma unroll
+    for (int o = 0; o <= MIX_MOST; ++o)
+        if (o < n_mix || o == MIX_MOST) {
+            const float s = block_sum(acc[o], part);
+            if (threadIdx.x == 0) mix[o < n_mix ? o : n_mix] = s;
+        }
+}
+
 // hc_mix as a small GEMM: a block of four rows computes all n_mix + 1 outputs for its rows - the rows' n values
 // are read once and kept in registers through the outputs' sweeps, fn streams coalesced from L2 - against
 // hc_mix_kernel's old twenty-five blocks a row, each pulling the row from L2 again.  A warp takes the outputs
@@ -2319,6 +2349,9 @@ void hc_mix(const float* r, const float* fn, float* mix, int n_embd, int rows, i
     // kernel's twenty-five blocks spread the dots over the card, one block of the GEMM would sit on one SM
     if (rows >= 8) {
         hc_mix_gemm_kernel<<<dim3(1, grid(rows, 4)), 8 * WARP, 0, cs(stream)>>>(r, fn, mix, HC * n_embd, n_mix, rows);
+    } else if (rows >= 2 && n_mix <= MIX_MOST && sum_threads(HC * n_embd) == 1024) {
+        // a window of guessed tokens: a block a row reads it once for all its mixes, hc_mix_kernel's bits
+        hc_mix_rows_kernel<<<rows, 1024, 0, cs(stream)>>>(r, fn, mix, HC * n_embd, n_mix);
     } else {
         hc_mix_kernel<<<dim3(n_mix + 1, rows), sum_threads(HC * n_embd), 0, cs(stream)>>>(r, fn, mix, HC * n_embd,
                                                                                           n_mix);
