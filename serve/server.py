@@ -4994,6 +4994,7 @@ class Service:
                             else self.engine.generate(prompt, max_new - n, sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        loop_wrapped = False            # the wrap-up closes a thinking that repeats (recover)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -5056,6 +5057,14 @@ class Service:
                                     if repeat_coverage >= LOOP_COVERAGE:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
+                                            break
+                                        if self.reasoning_loop_recovery == "wrap":
+                                            # "wrap": close the thinking with the wrap-up, as the budget does, and
+                                            # let the model answer (a template with no effort sentence to replace,
+                                            # Muse-Glimmer's "Reasoning strength: N.")
+                                            recovery_count += 1
+                                            loop_wrapped = True
+                                            wrap = True
                                             break
                                         if not emb:              # "recover": not for a request with pictures
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
@@ -5189,7 +5198,13 @@ class Service:
                         extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
-                        if wrap:
+                        if loop_wrapped:
+                            with self.status_lock:
+                                st["reasoning_recoveries"] = recovery_count
+                            print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
+                                  f"{n} tokens: closing it with the wrap-up and letting the model answer "
+                                  "(reasoning_loop_recovery: \"wrap\")", flush=True)
+                        elif wrap:
                             print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
                                   flush=True)
                         for t in extra:
@@ -7512,11 +7527,11 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     budget = cfg.get("reasoning_budget_tokens")        # #123: a default thinking budget for every request
     if budget is not None:
         budget_tokens(budget)
-    loops = cfg.get("reasoning_loop_recovery", False)  # #728: false (default) | "stop" | "recover" (true)
+    loops = cfg.get("reasoning_loop_recovery", False)  # #728: false (default) | "stop" | "recover" (true) | "wrap"
     if loops is True:
         loops = "recover"
-    if loops is not False and loops not in ("stop", "recover"):
-        raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not {loops!r}")
+    if loops is not False and loops not in ("stop", "recover", "wrap"):
+        raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"wrap\", not {loops!r}")
     # a reply's ANSWER that repeats whole passages (the same check as reasoning_loop_recovery): false (default) or
     # "stop" - the reply ends there as "length", as reasoning_loop_recovery's "stop" does for the thinking
     aloops = cfg.get("answer_loop_recovery", False)

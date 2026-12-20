@@ -207,6 +207,21 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertFalse(service.status['busy'])
         self.assertEqual(service.live_reqs, {})
 
+    def test_wrap_closes_a_repeating_thinking_and_lets_the_model_answer(self):
+        # A template with no effort sentence to replace (Muse-Glimmer's "Reasoning strength: N."): "wrap" closes
+        # the thinking with the wrap-up, as the budget does, and the model answers.
+        ids = self.tok.encode("<|im_start|>user\nSolve<|im_end|>\n<|im_start|>assistant\n<think>\n", parse_special=True)
+        engine = RecordingEngine(self.tok, [self.loop, 'Final answer.'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "wrap"
+        events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Final answer.')
+
     def test_natural_answer_with_shared_budget_and_preserved_prefix(self):
         engine, events = self.run_case(True)
         self.assertEqual(len(engine.calls), 2)
