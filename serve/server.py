@@ -2711,6 +2711,20 @@ def engine_args(cfg: dict) -> list[str]:
         seg = cfg.get("vram_segment_mib")
         if isinstance(seg, int) and not isinstance(seg, bool) and seg > 0 and "--vram-segment-mib" not in args:
             args += ["--vram-segment-mib", str(seg)]
+    # #3493 (opt-in): "conversation_cache" in the config - park whole conversations in RAM, so several (the main
+    # one, its subagents, short side requests) can take turns without being read again.  "auto" or true: the engine
+    # sizes it from the RAM free once the model is loaded (40% of what is left above the parking floor, at most
+    # 8192 MiB); a number: that many MiB.  Absent, false or 0: off, as before.  --conversation-cache-mib in the
+    # args itself wins over the key.
+    if "--conversation-cache-mib" not in args:
+        cc = cfg.get("conversation_cache")
+        if cc is True or cc == "auto":
+            args += ["--conversation-cache-mib", "auto"]
+        elif isinstance(cc, int) and not isinstance(cc, bool) and cc > 0:
+            args += ["--conversation-cache-mib", str(cc)]
+        elif cc not in (None, False, 0):
+            print(f'[strata] "conversation_cache" is {cc!r}: "auto", true or a number of MiB is what it takes: '
+                  "ignored", flush=True)
     args += parallel_args(cfg, args)
     return learned_profile_args(cfg, args)
 
@@ -4634,7 +4648,7 @@ class Service:
                     s["phase"] = "tool call complete"
                 s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
 
-    def _progress(self, last_print, every=1.0, st=None):
+    def _progress(self, last_print, every=5.0, st=None):
         """A progress line in the server window every `every` seconds while a request runs."""
         now = time.time()
         if now - last_print < every:
