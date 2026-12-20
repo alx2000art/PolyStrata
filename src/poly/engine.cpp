@@ -1870,7 +1870,7 @@ void Engine::shared_scratch() {
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
     if (rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
-    if (mmq_) {
+    if (mmq_ && n_used_ > 0) {   // the routed experts' rows; a dense model's mmq_ has none
         const size_t rr = n * n_used_;
         gu_ = fbuf(rr * 2 * n_ff_exp_);
         hx_ = fbuf(rr * n_ff_exp_);
@@ -1944,6 +1944,15 @@ void Engine::alloc() {
     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
     q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
+    // A dense model (no routed experts) has no expert tiles to make mmq_ for, but its prompt batch's dense
+    // matrices take the same MMQ products a MoE model's dense matrices already do (lin() asks Mmq::fits for
+    // each): the instance and the quantized rows' buffer (mqx_) are all it needs; the experts' buffers stay
+    // unallocated.  Without it the whole prompt ran on native_mmvq's dp4a cores (a 30B dense model's prompt at
+    // ~145 tokens/s on an RTX 4080 SUPER).
+    if (!mmq_ && n_moe_ == 0 && rows_ >= kStageRows) {
+        mmq_ = std::make_unique<Mmq>();
+        mqx_ = dmalloc(Mmq::q8_bytes(rows_, q_max), "scratch");
+    }
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
     const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
@@ -1954,7 +1963,8 @@ void Engine::alloc() {
     h_cpu_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory");
     h_logits_ = (float*) hmalloc((size_t) n_vocab_ * sizeof(float), "pinned memory");
 
-    if (mmq_) {
+    // The routed experts' buffers: none for a dense model, whose mmq_ (above) has only mqx_.
+    if (mmq_ && n_moe_ > 0) {
         const size_t rr = n * n_used_,
                      tab = (3 * rr + 3 * (size_t) n_expert_ + 3 + kClasses * ((size_t) n_expert_ + 1)) * sizeof(int32_t);
         mq_ = dmalloc(Mmq::q8_bytes((int64_t) rr, n_embd_), "scratch");
