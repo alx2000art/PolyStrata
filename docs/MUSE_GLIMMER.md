@@ -109,11 +109,33 @@ template is embedded in the GGUF, it does not need a separate download).  The of
 <https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B> and the same template is in
 <https://github.com/meta-models/muse-inference/blob/main/tokenizers/glimmer_1_5/chat_template.jinja>.
 
+### DFlash-2 drafting
+
+Meta's DFlash-2 block drafter runs beside the model with `--draft-model <file>` (and the server's `muse.json`
+`args`).  The file is the official GGUF conversion from `ggml-org/Muse-Glimmer-1.5-30B-GGUF`:
+
+```
+dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf   (1.57 GB; Q8_0 is 2.96 GB, BF16 5.56 GB)
+```
+
+The drafter reads the model's residuals after layers 1, 13, 25, 37 and 49 (`fc` projects the five taps to the
+model's width, normed by `hidden_norm`) into a sliding-window (2,048) ring per layer, and each draft round feeds a
+block of 16 rows (the anchor token plus 15 mask tokens) through its five dense layers with the two-tap dynamic
+convolutions around attention and the MLP.  Rows 1..15 are scored by the model's own output head and Meta's
+candidate selector (`pred`/`succ` Q4_0 codebooks); `--window 8` (the engine default for this model) takes up to
+seven guesses per window, and the model verifies every one, so the output is the same as without the drafter.
+The weights stay in VRAM (~1.6 GiB for the Q4_0 file), so a 16 GB card with Q3_K_M + `--kv q8_0` fits the drafter
+only at short-to-medium contexts; without it, `--window 1` turns guessing off.  A restored conversation state
+resets the drafter's rings (they are not part of the saved state); its next guesses fill from the new context, and
+correctness is unchanged.  The drafter needs one card and no `--batch`.
+
 ## Limits
 
 - Text only: the `mmproj` vision encoder is not read.
-- No draft block (the file has none), so answers go a token a step; `--window` only helps where the n-gram lookup
-  repeats the prompt's own text.
-- `--kv q8_0` is not wired for this architecture (fp16 caches only).
+- No draft block in the model file itself; the DFlash-2 file above is the drafter.  Without it, answers go a token a
+  step; `--window` only helps where the n-gram lookup repeats the prompt's own text.
+- `--kv q8_0` is supported: keys and values are ggml Q8_0 (int8 codes and one fp16 scale a 32-value block); the
+  window layers' rings stay fixed and the full layers grow with the context.  The FlashAttention-2 prompt path runs
+  on fp16 caches; a q8 cache takes the cuBLAS dequantizing path.
 - The dense weights cannot be split with the CPU: a file whose arena does not fit VRAM is refused at load with
   "no VRAM for the dense weights".

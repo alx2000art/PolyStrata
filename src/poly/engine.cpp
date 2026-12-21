@@ -24,6 +24,7 @@ static const bool g_pool_swap_ = [] {
 }();
 #include "qwen35.hpp"
 #include "eagle3.hpp"
+#include "dflash2.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include <immintrin.h>
@@ -377,6 +378,8 @@ struct Engine::Swap {
 
 Engine::Engine() = default;
 
+int Engine::block_window() const { return dflash2_ ? std::min(opt_.window, 8) : 4; }
+
 Engine::~Engine() {
     next_.reset();
     if (route_dump_) {
@@ -419,6 +422,8 @@ Engine::~Engine() {
     for (void* p : host_registered_) cudaHostUnregister(p);
     workers_.reset();
     mmq_.reset();
+    delete dflash2_;
+    dflash2_ = nullptr;
     for (void* p : dev_allocs_) cudaFree(p);
     for (Kv& k : kv_) vmm_free(k);
     for (Seq& q : seqs_)
@@ -1137,9 +1142,11 @@ void Engine::load_shape() {
         // drafter is the Engine's Eagle3 class, and the nextn probe does not apply to it
         const MetaValue* darch = dg_ ? dg_->get("general.architecture") : nullptr;
         const bool draft_eagle3 = darch && darch->type == MetaType::STRING && darch->s == "eagle3";
+        const bool draft_dflash2 = darch && darch->type == MetaType::STRING && darch->s == "dflash";
         if (nextn && nextn->u == 1 && gg_->find(probe)) block_ = gg_.get();
         else if (dg_ && dg_->find(probe)) block_ = dg_.get();
         else if (dg_ && draft_eagle3) block_ = nullptr;   // the Eagle3 drafter, no nextn block
+        else if (dg_ && draft_dflash2) { block_ = nullptr; draft_is_dflash2_ = true; }
         else if (dg_)
             throw std::runtime_error(opt_.draft_model + " has no block that guesses ahead for this model: no tensor " +
                                      probe);
@@ -1321,8 +1328,10 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     const Shards file(o.model);
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
-    if (o.kv_format == KvFmt::kQ8_0 && name != "qwen35moe" && name != "deepseek4")
-        throw std::runtime_error("--kv q8_0 is only supported for qwen35moe and deepseek4 models in v1; this is a '" + name + "' model");
+    if (o.kv_format == KvFmt::kQ8_0 && name != "qwen35moe" && name != "deepseek4" && name != "muse-glimmer" &&
+        name != "muse_glimmer")
+        throw std::runtime_error("--kv q8_0 is only supported for qwen35moe, deepseek4 and muse-glimmer models in v1; "
+                                 "this is a '" + name + "' model");
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
         if (name == "qwen35moe") return std::make_unique<Qwen35>();
@@ -2295,7 +2304,7 @@ void Engine::load(const Options& o) {
     // The eagle gate above must not cover this: with --window 1 the eagle is absent and the weights are
     // still the model's own.
     eager_head_mix();
-    if (block_ != dg_.get() && !draft_is_eagle3_) dg_.reset();
+    if (block_ != dg_.get() && !draft_is_eagle3_ && !draft_is_dflash2_) dg_.reset();
     hi_ = end_ < 0 ? n_layer_ : end_;
 
     // STRATA_POLY_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
@@ -2448,6 +2457,36 @@ void Engine::load(const Options& o) {
             dense_ = (uint8_t*) dmalloc(dense_bytes_ + 256, "the dense weights");
             zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
         }
+    }
+
+    // Meta's DFlash-2 drafter for Muse-Glimmer: its own file, weights and rings beside the dense model.  Its
+    // taps are the residual after five target layers, captured through dense_tap() and fed through context().
+    if (draft_is_dflash2_) {
+        if (!dynamic_cast<MuseGlimmer*>(this))
+            throw std::runtime_error("the DFlash-2 drafter is supported for muse-glimmer models only");
+        if (!opt_.layer_split.empty() || opt_.batch > 0)
+            throw std::runtime_error("the DFlash-2 drafter needs one card and --batch 0");
+        const MetaValue* m = dg_ ? dg_->get("tokenizer.ggml.mask_token_id") : nullptr;
+        if (!m || !m->is_num() || (int) m->u < 0 || (int) m->u >= n_vocab_)
+            throw std::runtime_error("the DFlash-2 drafter's mask token is outside the vocabulary");
+        std::vector<float> mask((size_t) n_embd_);
+        embed((int32_t) m->u, mask.data());
+        if (!output_.p) throw std::runtime_error("the DFlash-2 drafter needs the output head on this card");
+        try {
+            dflash2_ = new DFlash2();
+            dflash2_->load(*dg_, output_.p, output_.type, output_.n_in, output_.n_out, mask.data(), n_vocab_, st_);
+        } catch (...) {
+            delete dflash2_;
+            dflash2_ = nullptr;
+            throw;
+        }
+        const std::vector<int>& tl = dflash2_->tap_layers();
+        if (tl.size() > 8) throw std::runtime_error("the DFlash-2 drafter has too many tap layers");
+        for (int t : tl)
+            if (t < 0 || t >= n_layer_)
+                throw std::runtime_error("the DFlash-2 drafter taps a layer this model has not");
+        dspark_taps_n_ = (int) tl.size();
+        for (size_t i = 0; i < tl.size(); ++i) dspark_tap_layers_[i] = tl[i];
     }
 
     // A guess needs the recurrent layers' state as it was before it.  Where that is a copy in VRAM for every
@@ -2854,6 +2893,7 @@ void Engine::alloc() {
         eagle3_->begin(rows_, opt_.max_context, blas_);
         eagle_emb_ = (float*) hmalloc(n_embd_ * sizeof(float), "the eagle emb");
     }
+    if (dflash2_) df2_emb_ = (float*) hmalloc(n_embd_ * sizeof(float), "the dflash2 emb");
     // STRATA_POLY_ROUTE_DUMP=<file>: moe()'s (layer, expert) stream goes there, uint16 codes behind an 8-byte
     // header, for pool_tune.py to replay the expert ladder over other pool sizes without the runs.  Here,
     // where layers_ and n_expert_ are final (alloc() runs after load_geometry()).
@@ -2899,6 +2939,7 @@ void Engine::save_profile() const {
 void Engine::reset() {
     OnCard here(device_, split_);
     ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
+    if (dflash2_) dflash2_->reset();
     pos_ = 0;
     ahead_pos_ = -1;
     if (next_) next_->reset();
@@ -3015,6 +3056,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     ck(cudaMemcpy(state_, src, state_n_ * sizeof(float), cudaMemcpyHostToDevice), "load state");
     load_extra(src + state_n_ * sizeof(float), pos);
     if (eagle3_) eagle3_->load_state(src + card_state_bytes(), pos);
+    if (dflash2_) dflash2_->reset();   // the rings are not part of the saved state: rebuild them from new context
     pos_ = pos;
     ahead_pos_ = -1;
     if (next_) next_->load_state(src + card_state_bytes_all(), pos);
@@ -4716,7 +4758,10 @@ void Engine::run(const int32_t* tokens, int n) {
                 for (int il = lo_; il < hi_; ++il) {
                     Layer& L = layers_[(size_t) il];
                     layer_head(L, il, n);
-                    if (!L.moe) continue;
+                    if (!L.moe) {
+                        dense_tap(il, n);
+                        continue;
+                    }
                     moe_shared(L, il, n);
                     moe_card(L, il, n);
                     layer_tail(L, il, n);
@@ -4736,7 +4781,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // expert still runs beside the host's route().  The first layer has no tail to merge and the last layer's
     // tail is followed by the output path, so both keep their own recording.
     static const bool merge_graphs = std::getenv("STRATA_POLY_MERGE") != nullptr;
-    if (merge_graphs) {
+    if (merge_graphs && !dflash2_) {
         up(lo_, n, (size_t) n - 1);
         for (int il = lo_; il < hi_; ++il) {
             Layer& L = layers_[(size_t) il];
@@ -4783,7 +4828,10 @@ void Engine::run(const int32_t* tokens, int n) {
         Layer& L = layers_[(size_t) il];
         if (bell_ && card) bell_watermark(il);
         up(il, n, (size_t) n - 1);
-        if (!L.moe) continue;
+        if (!L.moe) {
+            dense_tap(il, n);
+            continue;
+        }
         if (batched(L, n)) moe_rows(L, il, n);
         else if (!on_card(il, n, (size_t) n - 1)) {
             if (moe(L, il, n)) moe_add(n);
@@ -4921,7 +4969,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
                 pos_ = at[(size_t) i];
             }
         }
-        if (!L.moe) continue;
+        if (!L.moe) {
+            dense_tap(il, n);
+            continue;
+        }
         // --resident-topk's cap lives in route(), while the card paths route inside their recorded graphs
         // with the full width: a capped window takes the moe() path, whose routing is the host's.
         const bool capped = opt_.resident_topk > 0 && n <= 16 && opt_.resident_topk < n_used_;
@@ -5172,6 +5223,8 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     }
     // behind the logits: the caller has them while the card does this
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
+    // the drafter's rings follow the tokens this call fed, after the head that needed no rows of them
+    if (dflash2_ && !in_read_ && dspark_taps_n_ > 0) dflash2_->context(dspark_taps_, n, pos_, st_);
     pos_ += n;
     stats_.tokens += n;
 }
@@ -5182,6 +5235,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
 // one call's taps only, and the read's end injects them in batches from there.
 void Engine::tap_capture(int il, int n) {
     if (!dspark_taps_) return;
+    if (dflash2_) eagle_taps_ = 1;   // Muse-Glimmer's residual is one stream: its row itself
     // DBG(eagle3) STRATA_EAGLE_TAPS: which of the layer.s state the drafter's taps carry.  mix (the model's own
     // collapse of its streams, as its hidden states are made); mean (the streams averaged); s0..s3
     // (one stream as it lies).  A tap is n_embd values a row either way.
@@ -5211,15 +5265,10 @@ void Engine::tap_capture(int il, int n) {
                                      r_ + size_t(eagle_taps_ - 1) * n_embd_, size_t(streams()) * n_embd_ * 4,
                                      size_t(n_embd_) * 4, n, cudaMemcpyDeviceToDevice, cs(st_)),
                    "a tap stream");
-            // The read walks the calls layer by layer, so this slot is right for the call in hand only:
-            // it goes to the host right away, into that call's rows of the tap's own plane.  pos_ is not
-            // trusted for the offset (a parked read restarts it) - a row count keeps the rows in order.
+            // The read's calls may visit the layers call-major (the early path) or layer-major (the staged one):
+            // the row's place in the read is its position from the read's start, which both orders give.
             if (in_read_ && taps_host_) {
-                if (tap_row_slot_ != i) {   // the read has moved to the next tap layer: rows start over
-                    tap_row_slot_ = i;
-                    tap_row_ = 0;
-                }
-                const int64_t off = tap_row_;
+                const int64_t off = pos_ - taps_pos0_;
                 if (off >= 0 && off + n <= taps_rows_)
                     // the device buffer is [row][tap][n_embd]: tap i's rows sit a dspark_taps_n_ * n_embd
                     // stride apart - a contiguous copy here would sweep the neighbouring taps and rows into
@@ -5230,17 +5279,24 @@ void Engine::tap_capture(int il, int n) {
                                          size_t(dspark_taps_n_) * n_embd_ * sizeof(float),
                                          size_t(n_embd_) * sizeof(float), n, cudaMemcpyDeviceToHost, cs(st_)),
                        "the taps to the host");
-                tap_row_ += n;
             }
             break;
         }
+}
+
+// A dense architecture's layer end: its head left the layer's residual in r_, where the DFlash-2 taps read it.
+void Engine::dense_tap(int il, int n) {
+    if (dflash2_) tap_capture(il, n);
 }
 
 // A layer for n tokens, as run() hands it to the card when nothing is replayed or printed.
 void Engine::layer(int il, int n) {
     Layer& L = layers_[(size_t) il];
     layer_head(L, il, n);
-    if (!L.moe) return;
+    if (!L.moe) {
+        dense_tap(il, n);
+        return;
+    }
     if (batched(L, n)) {
         moe_rows(L, il, n);
     } else {
@@ -5295,13 +5351,16 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // DSpark/EAGLE: the read's taps ride to the host (the layer-major order rewrites the device
     // buffer per call); the read's end injects them in batches.  The buffer indexes READ-RELATIVE
     // rows: a prompt arrives in chunks, and pos_ inside the read is the chunk's absolute start.
-    if (eagle3_ && dspark_taps_n_) {
+    // DFlash-2's early (call-major) path feeds the drafter right after each call, from the device buffer:
+    // a long prompt never needs the taps' host copy.
+    const bool early = n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead;
+    if ((eagle3_ || (dflash2_ && !early)) && dspark_taps_n_) {
         taps_pos0_ = pos_;
         taps_rows_ = n;
         tap_row_ = 0;
         tap_row_slot_ = -1;
         taps_host_ = (float*) std::malloc(size_t(dspark_taps_n_) * size_t(n) * n_embd_ * sizeof(float));
-        if (!taps_host_) throw std::runtime_error("the eagle3 taps' host buffer ran out of memory");
+        if (!taps_host_) throw std::runtime_error("the drafter's taps host buffer ran out of memory");
     }
     OnCard here(device_, split_);
     cover(pos_ + n);
@@ -5314,13 +5373,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         share = [&, to](int done, int of) { return (*asked)(lo_ * of + done * (to - lo_), n_layer_ * of); };
         return (const std::function<bool(int, int)>*) &share;
     };
-    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead) {
+    if (early) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
         Behind behind;
         for (int c = 0; c < n_calls; ++c) {
             const Call& call = calls_[(size_t) c];
+            const int64_t call_pos = pos_;
             if (next_) {
                 run(tokens + call.at, call.m);
                 behind.wait();
@@ -5331,6 +5391,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             } else {
                 eval(tokens + call.at, call.m, false);
             }
+            if (dflash2_ && !next_) dflash2_->context(dspark_taps_, call.m, call_pos, st_);
             if (call.mark >= 0 && marks[call.mark].state) {
                 behind.wait();
                 save_state(marks[call.mark].state);
@@ -5632,6 +5693,26 @@ void Engine::eagle_read_tail(const int32_t* tokens, int n) {
         }
         std::free(emb_stage);
     }
+    // DFlash-2: the read's rows, row-major [row][tap][n_embd], through the drafter's fc and each layer's k/v into
+    // its rings at the read's positions.
+    if (dflash2_ && taps_host_) {
+        ck(cudaStreamSynchronize(cs(st_)), "the taps' ride");
+        const int chunk = std::min(rows_, 64);
+        std::vector<float> stage((size_t) chunk * dspark_taps_n_ * n_embd_);
+        for (int64_t p = 0; p < n; p += chunk) {
+            const int m = int(std::min<int64_t>(chunk, n - p));
+            for (int r = 0; r < m; ++r)
+                for (int tp = 0; tp < dspark_taps_n_; ++tp)
+                    std::memcpy(stage.data() + ((size_t) r * dspark_taps_n_ + tp) * n_embd_,
+                                taps_host_ + ((size_t) tp * taps_rows_ + (size_t) (p + r)) * n_embd_,
+                                size_t(n_embd_) * sizeof(float));
+            ck(cudaMemcpyAsync(dspark_taps_, stage.data(), size_t(m) * dspark_taps_n_ * n_embd_ * sizeof(float),
+                               cudaMemcpyHostToDevice, cs(st_)),
+               "the taps back");
+            ck(cudaStreamSynchronize(cs(st_)), "the taps back");
+            dflash2_->context(dspark_taps_, m, taps_pos0_ + p, st_);
+        }
+    }
     // STRATA_EAGLE_DUMP_TAPS=<dir>: this read's rows as one training block of the head's fine-tune -
     // {pos0, n, tokens[n], taps[n][3][n_embd] bf16}.  The taps ride in the host's [tap][row] planes;
     // the block writes them row-major ([row][tap][embd], the fc's own order).  The inject above synced
@@ -5851,6 +5932,7 @@ void Engine::window(const int32_t* tokens, int t) {
     ck(cudaStreamSynchronize(cs(st_)), "window");
     if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
     recorded_ = recorded_ || recorded;
+    if (dflash2_ && !in_read_ && dspark_taps_n_ > 0) dflash2_->context(dspark_taps_, t, pos_, st_);
     win_ = t;
 }
 
@@ -5993,6 +6075,13 @@ void Engine::draft_step(int32_t token, int i) {
 
 int32_t Engine::draft(int32_t token, int i, float* prob) {
     if (next_) return next_->draft(token, i, prob);   // the last card has the draft block
+    if (dflash2_) {
+        OnCard here(device_, split_);
+        if (token < 0 || token >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
+        if (i == 0) embed(token, df2_emb_);   // the anchor's raw embedding row (the block's row 0)
+        const int max_d = std::max(1, std::min(opt_.window - 1, dflash2_->block_size() - 1));
+        return dflash2_->draft(token, df2_emb_, pos_, i, max_d, prob, st_);
+    }
     if (eagle3_) {
         // the EAGLE-3 drafter: its own one-layer forward and its own linear cache - the position
         // bookkeeping lives in the class, the embed and the likeliest here

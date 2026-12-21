@@ -39,6 +39,7 @@ namespace strata::poly {
 struct ExpertBell;   // kernels.hpp: the doorbell's pinned struct (h_bell_)
 
 class Eagle3;   // the EAGLE-3 draft head (eagle3.hpp) - the Engine's --draft-model drafter
+class DFlash2;  // Meta's DFlash-2 block drafter for Muse-Glimmer (dflash2.hpp)
 
 class Shards;
 struct Likeliest;
@@ -331,6 +332,9 @@ public:
     /// the guesses can be checked, and keep(n) makes the first n tokens part of the sequence and forgets the rest.
     /// What a kept token computed is what eval() would have computed for it.
     int max_window() const { return opt_.window; }
+    /// The tokens of a block's window: the known one and its guesses.  A block drafter with more rows (DFlash-2)
+    /// takes the whole engine window; the nextn block's guesses are four tokens.
+    int block_window() const;
     void window(const int32_t* tokens, int t);
     const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
     void keep(int n);
@@ -342,7 +346,7 @@ public:
     /// in the model's place.  p is the probability the block gives what it returns.  pos() + i must be inside the
     /// context.  logits() is left alone.  An architecture may guess with a small model of its own instead of a
     /// block (draft_step()); the calls are the same.
-    bool drafts() const { return next_ ? next_->drafts() : draft_ || eagle3_ != nullptr; }
+    bool drafts() const { return next_ ? next_->drafts() : draft_ || eagle3_ != nullptr || dflash2_ != nullptr; }
     /// DBG(eagle3) STRATA_EAGLE_TAPS_ONLY=1: capture the decode taps and never ask the head.
     /// The dumps for TRAINING need exactly this: with --window >1 the neighbouring rows are the
     /// head's own guesses, so the trainer's next-row label would be the head's proposal rather
@@ -1042,13 +1046,17 @@ protected:
     // tap layers (dspark_target_layer_ids - this model's last three); the capture rides the layer loop's tails
     // and hc_mean collapses the streams to one n_embd row a call row per tap slot.
     float* dspark_taps_ = nullptr;                 ///< dspark_taps_n_ slots of rows_ * n_embd_ floats
-    int dspark_tap_layers_[3] = {-1, -1, -1};      ///< the layers the taps come from
+    int dspark_tap_layers_[8] = {-1, -1, -1, -1, -1, -1, -1, -1};   ///< the layers the taps come from
     int dspark_taps_n_ = 0;                        ///< the filled slots (0: the capture is off)
     int dspark_last_n_ = 0;                        ///< the last eval's token count: its taps sit in dspark_taps_
     int eagle_taps_ = -1;                          ///< STRATA_EAGLE_TAPS: 0 the streams' mean, 1..4 a stream
     bool draft_is_eagle3_ = false;                 ///< the draft file is a dflash/eagle3 head - the
                                                    ///< Eagle3 drafter consumes it, not the nextn probe
+    bool draft_is_dflash2_ = false;                ///< the draft file is Meta's DFlash-2 block drafter (Muse-Glimmer)
     Eagle3* eagle3_ = nullptr;                     ///< the EAGLE-3 drafter (the head's weights, its KV)
+    DFlash2* dflash2_ = nullptr;                   ///< the DFlash-2 drafter (dflash2.hpp)
+    float* df2_emb_ = nullptr;                     ///< the anchor token's raw embedding (host), a draft round
+    void dense_tap(int il, int n);                 ///< a dense architecture's layer end: the DFlash-2 taps
     int eagle_dbg_ = 0;                            ///< the draft() debug prints left (3 then silent)
     float* taps_host_ = nullptr;                   ///< the read's taps on the host, a plane a tap (tap x row)
     int64_t taps_pos0_ = 0;                        ///< the read's start position (bookkeeping)

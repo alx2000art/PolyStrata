@@ -70,12 +70,9 @@ const bool eagle_stats = [] {
 // A save is a file of some 40 KB and a rename.
 constexpr double kProfileSaveMs = 10000.0;
 
-// The most tokens of a window whose guesses are the block's: the token the model has and three guesses, each
-// from the one before.  A repeat of the conversation may fill a longer window (Options::window).
-constexpr int kBlockWindow = 4;
-
-// A window longer than that is for a copy: a repeat of the conversation whose match is this many tokens or more.
-// A repeat of a few tokens is in any text, and what followed it there is seldom what follows here for long.
+// A window longer than the block's (Engine::block_window) is for a copy: a repeat of the conversation whose
+// match is this many tokens or more.  A repeat of a few tokens is in any text, and what followed it there is
+// seldom what follows here for long.
 constexpr int kCopyMatch = 8;
 
 // With batch slots a prompt is read in pieces: between two, a BYIELD can stop the read and the slots write for half
@@ -596,7 +593,8 @@ struct Session {
                 const bool room = engine.pos() + most <= engine.max_context();
                 const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
                 const int match = repeats.last_match();
-                const int widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);   // this round's window
+                const int block_window = engine.block_window();
+                const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
                 const int k = std::min(offered, widest - 1);
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
@@ -626,7 +624,7 @@ struct Session {
                     }();
                     int n_d = 0;
                     for (int32_t from = (draft_prev && !history.empty()) ? history.back() : t;
-                         n_d < std::min(most, kBlockWindow) - 1 && guesses.wants(n_d); from = d[n_d++]) {
+                         n_d < std::min(most, block_window) - 1 && guesses.wants(n_d); from = d[n_d++]) {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);

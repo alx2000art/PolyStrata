@@ -56,11 +56,16 @@ private:
         Dev post_ffn;          ///< post_ffw_norm
         uint16_t* keys = nullptr;   ///< rows of n_kv * head_dim, fp16: max_context of them, or ring_ in a window layer
         uint16_t* vals = nullptr;
+        // q8_0 cache (opt-in): n_kv * head_dim int8 codes a row and n_kv * (head_dim / 32) fp16 scales a row
+        int8_t*   k_codes  = nullptr;
+        uint16_t* k_scales = nullptr;
+        int8_t*   v_codes  = nullptr;
+        uint16_t* v_scales = nullptr;
     };
 
     void attn(Block& B, int64_t pos, int n);
     void attn_rows(Block& B, int n);
-    void store(const float* x, uint16_t* cache, const Block& B, int64_t pos, int n);
+    void store(const float* x, uint16_t* cache, int8_t* codes, uint16_t* scales, const Block& B, int64_t pos, int n);
     template <class F>
     void window_runs(int64_t pos, F&& f) const;
 
@@ -78,6 +83,8 @@ private:
     float *qraw_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr,
           *score_ = nullptr;
     float* awork_ = nullptr;   ///< a prompt batch's attention (attend_batch)
+    float* q8w_ = nullptr;     ///< a q8 prompt batch's K and V blocks, dequantized to fp16 (kwork | vwork)
+    size_t work_halves_ = 0;   ///< halves each of q8w_'s two halves
 };
 
 }  // namespace strata::poly

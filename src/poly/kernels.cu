@@ -1938,6 +1938,132 @@ attn_flash64_kernel(const float* __restrict__ q, const half* __restrict__ kcache
 #endif
 }
 
+// attend_batch() for heads of 128 values in groups of 8 (Flint's) or 16 (Muse-Glimmer's), the way
+// attn_flash64_kernel goes, with a window over a ring of rows: a launch block takes kFlash128Tokens<G> tokens of a
+// group, 128 rows of queries with a token's G heads side by side, a warp two tokens of 8 heads (G = 8) or one token
+// of 16 heads (G = 16), and walks the keys 64 at a time.  The walk starts at a multiple of 64, so a token's keys go
+// in the same blocks whatever tokens the call has beside it: a block it attends none of changes none of its sums.
+// The two buffers of keys and values take 68 KiB, past the 48 a block has without asking: the launch asks for them
+// (attend_batch()).
+constexpr int FLASH128_KEYS = 64, FLASH128_ROW = 128 + 8;
+constexpr int FLASH128_SMEM = 2 * 2 * FLASH128_KEYS * FLASH128_ROW * int(sizeof(half));
+template <int G> constexpr int kFlash128Tokens = G == 8 ? 16 : 8;
+
+template <int G>
+__global__ void __launch_bounds__(8 * WARP)
+attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
+                     float* __restrict__ out, int rows, int n_head, int kv_heads, long long pos, float scale_log2,
+                     int window, int ring) {
+#if STRATA_POLY_MMA
+    constexpr int DIM = 128, KEYS = FLASH128_KEYS, ROW = FLASH128_ROW, TOKENS = kFlash128Tokens<G>;
+    extern __shared__ __align__(16) half flash_sm[];
+    half(*ks)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm);
+    half(*vs)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm + 2 * KEYS * ROW);
+    const int g = blockIdx.y, t0 = blockIdx.x * TOKENS, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
+    const int gid = lane / 4, tig = lane % 4;
+    // the thread's rows gid and gid + 8: the heads gid and gid + 8 of one token (G = 16), or the head gid of the
+    // two tokens 2w and 2w + 1 of the block (G = 8)
+    const int tok[2] = {G == 8 ? t0 + 2 * w : t0 + w, G == 8 ? t0 + 2 * w + 1 : t0 + w};
+    const int head[2] = {g * G + gid, G == 8 ? g * G + gid : g * G + gid + 8};
+    uint32_t qa[8][4];   // a block of 16 values a step, in log2 units
+    for (int k = 0; k < 8; ++k)
+        for (int i = 0; i < 2; ++i)
+            for (int hi = 0; hi < 2; ++hi) {
+                float2 x = make_float2(0.0f, 0.0f);
+                if (tok[i] < rows)
+                    x = *reinterpret_cast<const float2*>(q + (size_t(tok[i]) * n_head + head[i]) * DIM + 16 * k +
+                                                         8 * hi + 2 * tig);
+                qa[k][i + 2 * hi] = half2_bits(x.x * scale_log2, x.y * scale_log2);
+            }
+    float o[16][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+    for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    // the block's tokens attend positions [lo, hi): from the first one's window to the last one
+    const long long hi = pos + min(t0 + TOKENS, rows);
+    const long long lo = window > 0 ? max(0LL, pos + t0 - window + 1) : 0;
+    const auto fetch = [&](int buf, long long k0) {
+        for (int i = threadIdx.x; i < KEYS * DIM / 8; i += 8 * WARP) {
+            const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
+            const long long key = k0 + r;
+            const bool whole = key >= lo && key < hi;   // the others are zeros, which no weight reads
+            const size_t at = whole ? (size_t(ring > 0 ? key % ring : key) * kv_heads + g) * DIM + c : 0;
+            flash_copy(&ks[buf][r][c], kcache + at, whole);
+            flash_copy(&vs[buf][r][c], vcache + at, whole);
+        }
+        flash_commit();
+    };
+    const long long first = lo / KEYS * KEYS;
+    fetch(0, first);
+    int buf = 0;
+    for (long long k0 = first; k0 < hi; k0 += KEYS, buf ^= 1) {
+        __syncthreads();   // the buffer the last block was worked on in is free
+        if (k0 + KEYS < hi) {
+            fetch(buf ^ 1, k0 + KEYS);
+            flash_wait<1>();
+        } else {
+            flash_wait<0>();
+        }
+        __syncthreads();
+        float s[8][4];
+        for (int n = 0; n < 8; ++n) {
+            s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+            for (int k = 0; k < 8; k += 2) {
+                uint32_t b[4];   // keys 8 n.., values 16 k.. and 16 (k + 1)..
+                ldmatrix_x4(b, &ks[buf][8 * n + lane % 8][16 * k + 8 * (lane / 8)], false);
+                mma16816(s[n], qa[k], b);
+                mma16816(s[n], qa[k + 1], b + 2);
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            const long long own = pos + tok[i];   // the row's token attends positions (own - window, own]
+            float mx = -INFINITY;
+            for (int n = 0; n < 8; ++n)
+                for (int j = 2 * i; j < 2 * i + 2; ++j) {
+                    const long long key = k0 + 8 * n + 2 * tig + j % 2;
+                    if (key > own || (window > 0 && key <= own - window)) s[n][j] = -INFINITY;
+                    mx = fmaxf(mx, s[n][j]);
+                }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            const float now = fmaxf(m[i], mx), base = now == -INFINITY ? 0.0f : now;
+            const float f = exp2f(m[i] - base);
+            m[i] = now;
+            l[i] *= f;
+            for (int n = 0; n < 16; ++n) {
+                o[n][2 * i] *= f;
+                o[n][2 * i + 1] *= f;
+            }
+            for (int n = 0; n < 8; ++n)
+                for (int j = 2 * i; j < 2 * i + 2; ++j) {
+                    s[n][j] = exp2f(s[n][j] - base);
+                    l[i] += s[n][j];
+                }
+        }
+        for (int k = 0; k < 4; ++k) {   // keys 16 k..: the weights as an A fragment
+            const uint32_t pa[4] = {half2_bits(s[2 * k][0], s[2 * k][1]), half2_bits(s[2 * k][2], s[2 * k][3]),
+                                    half2_bits(s[2 * k + 1][0], s[2 * k + 1][1]),
+                                    half2_bits(s[2 * k + 1][2], s[2 * k + 1][3])};
+            for (int n = 0; n < 16; n += 2) {
+                uint32_t b[4];   // keys 16 k.., values 8 n.. and 8 (n + 1)..
+                ldmatrix_x4(b, &vs[buf][16 * k + lane % 8 + 8 * (lane / 8 % 2)][8 * n + 8 * (lane / 16)], true);
+                mma16816(o[n], pa, b);
+                mma16816(o[n + 1], pa, b + 2);
+            }
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+        if (tok[i] >= rows) continue;
+        float* y = out + (size_t(tok[i]) * n_head + head[i]) * DIM + 2 * tig;
+        for (int n = 0; n < 16; ++n)
+            *reinterpret_cast<float2*>(y + 8 * n) = make_float2(o[n][2 * i] / l[i], o[n][2 * i + 1] / l[i]);
+    }
+#else
+    (void) q, (void) kcache, (void) vcache, (void) out, (void) rows, (void) n_head, (void) kv_heads, (void) pos,
+        (void) scale_log2, (void) window, (void) ring;   // never launched without the tensor cores
+#endif
+}
+
 __global__ void softcap_kernel(float* x, size_t n, float cap) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) x[i] = tanhf(x[i] * (1.0f / cap)) * cap;
@@ -2248,16 +2374,20 @@ __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict_
 inline cudaStream_t cs(void* stream) { return (cudaStream_t) stream; }
 inline int grid(size_t n, int block) { return int((n + block - 1) / block); }
 
-// Whether the tensor-core kernels run as such here: built for Turing or newer (STRATA_POLY_MMA), and not from a PTX
-// of an older card compiled for this one.
-bool tensor_cores() {
+// The PTX version the tensor-core kernels run from here, 0 under HIP: a card running an older card's PTX has only
+// that card's instructions.
+int kernels_ptx() {
 #if defined(__HIPCC__)
-    return false;
+    return 0;
 #else
     cudaFuncAttributes a{};
-    return cudaFuncGetAttributes(&a, attn_flash64_kernel) == cudaSuccess && a.ptxVersion >= 75;
+    return cudaFuncGetAttributes(&a, attn_flash64_kernel) == cudaSuccess ? a.ptxVersion : 0;
 #endif
 }
+
+// Whether the tensor-core kernels run as such here: built for Turing or newer (STRATA_POLY_MMA), and not from a PTX
+// of an older card compiled for this one.
+bool tensor_cores() { return kernels_ptx() >= 75; }
 
 void blas_ck(cublasStatus_t s, const char* what) {
     if (s != CUBLAS_STATUS_SUCCESS)
@@ -2725,6 +2855,28 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
         attn_flash64_kernel<<<dim3(grid(rows, FLASH_TOKENS), kv_heads), 4 * WARP, 0, cs(stream)>>>(
             q, (const half*) kcache, (const half*) vcache, out, rows, n_head, kv_heads, (long long) pos,
             scale * 1.44269504f);
+        return;
+    }
+    if (dim == 128 && (per == 8 || per == 16) && !whole && kq8.codes == nullptr && vq8.codes == nullptr &&
+        kernels_ptx() >= 80) {
+        // the device's own setting: asked on whichever card the call is for
+        if (per == 8) {
+            const cudaError_t e = cudaFuncSetAttribute(attn_flash128_kernel<8>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_SMEM);
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
+            attn_flash128_kernel<8><<<dim3(grid(rows, kFlash128Tokens<8>), kv_heads), 8 * WARP, FLASH128_SMEM,
+                                       cs(stream)>>>(q, (const half*) kcache, (const half*) vcache, out, rows, n_head,
+                                                     kv_heads, (long long) pos, scale * 1.44269504f, window, ring);
+        } else {
+            const cudaError_t e = cudaFuncSetAttribute(attn_flash128_kernel<16>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_SMEM);
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
+            attn_flash128_kernel<16><<<dim3(grid(rows, kFlash128Tokens<16>), kv_heads), 8 * WARP, FLASH128_SMEM,
+                                        cs(stream)>>>(q, (const half*) kcache, (const half*) vcache, out, rows, n_head,
+                                                      kv_heads, (long long) pos, scale * 1.44269504f, window, ring);
+        }
         return;
     }
     const cublasHandle_t h = (cublasHandle_t) blas;
