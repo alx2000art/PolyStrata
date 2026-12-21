@@ -183,15 +183,16 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 // (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
 constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }
 std::size_t native_q8_1_il_bytes(int n_in, int ncols);
-// Writes the interleaved copy of 2..4 columns of plain q8_1 blocks (native_quantize_q8_1's, or a fused producer's)
+// Writes the interleaved copy of 2..8 columns of plain q8_1 blocks (native_quantize_q8_1's, or a fused producer's)
 // to x_il (native_q8_1_il_bytes): the same values in the same bytes.
 /// native_quantize_q8_1 and native_q8_1_interleave in one launch (CUDA): the same bytes in both buffers.
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream);
 void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream);
-// True when native_mmvq_il runs its own kernel for this call (IQ4_XS, Q4_K, Q5_K, Q6_K, 2-4 columns, the exact layout).
+// True when native_mmvq_il runs its own kernel for this call (IQ4_XS, Q4_K, Q5_K, Q6_K, the exact layout; Q3_K too
+// from a table or an override).  1-4 columns always; 5-8 only with STRATA_MMVQ_IL_WIDE=1.
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out);
-// native_mmvq for 2..4 columns whose copy native_q8_1_interleave wrote, bitwise native_mmvq's output: kernels in which a
-// warp takes 1, 2 or 4 rows and reads the columns from the interleaved copy; native_mmvq (x_q8_1) when not supported.
+// native_mmvq for 1..8 columns whose copy native_q8_1_interleave wrote, bitwise native_mmvq's output: kernels in which
+// a warp takes 1, 2 or 4 rows and reads the columns from the interleaved copy; native_mmvq when not supported.
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream);
 // The table's rows a warp (0, 1, 2, 4; 0 = native_mmvq's kernels) for a card of compute capability `cc` (major * 10 + minor).

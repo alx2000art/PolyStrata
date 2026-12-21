@@ -122,8 +122,11 @@ The drafter reads the model's residuals after layers 1, 13, 25, 37 and 49 (`fc` 
 model's width, normed by `hidden_norm`) into a sliding-window (2,048) ring per layer, and each draft round feeds a
 block of 16 rows (the anchor token plus 15 mask tokens) through its five dense layers with the two-tap dynamic
 convolutions around attention and the MLP.  Rows 1..15 are scored by the model's own output head and Meta's
-candidate selector (`pred`/`succ` Q4_0 codebooks); `--window 8` (the engine default for this model) takes up to
-seven guesses per window, and the model verifies every one, so the output is the same as without the drafter.
+candidate selector (`pred`/`succ` Q4_0 codebooks); a window of four tokens (three guesses) is the default for DFlash-2
+because the target's 1-4-column products take the interleaved small-batch kernels (`native_mmvq_il`, bitwise equal to
+`native_mmvq`), while 5-8 columns fall back to the slower plain path.  `STRATA_POLY_DFLASH_WINDOW=2..8` changes the
+window (8 takes up to seven guesses), `STRATA_MMVQ_IL_WIDE=1` allows the interleaved kernels for 5-8 columns too, and
+`STRATA_MMVQ_IL=0` turns them off.  The model verifies every guess, so the output is the same as without the drafter.
 The weights stay in VRAM (~1.6 GiB for the Q4_0 file), so a 16 GB card with Q3_K_M + `--kv q8_0` fits the drafter
 only at short-to-medium contexts; without it, `--window 1` turns guessing off.  A restored conversation state
 resets the drafter's rings (they are not part of the saved state); its next guesses fill from the new context, and

@@ -251,12 +251,14 @@ int check_tables() {
         for (int nc = 2; nc <= 4; ++nc)
             for (int n_out : {512, 2560, 6144, 10240, 12288, 248320}) {
                 const int a = native_mmvq_il_rows_for(86, type, nc, n_out);
-                // sm_89 and sm_120 have no table of their own: they answer the shared table (what sm_86 answered before its
-                // own 143-dense table, which differs only in Q3_K, a type the shared table does not use)
+                // sm_89 uses the sm_86 table (shared rows plus Q3_K); sm_120 has no table of its own and answers the
+                // shared one, which differs from sm_86 only in Q3_K
                 const int b = native_mmvq_il_rows_for(89, type, nc, n_out);
-                if (b != native_mmvq_il_rows_for(120, type, nc, n_out) || (type != 11 && b != a) || (type == 11 && b != 0)) {
+                const int c = native_mmvq_il_rows_for(120, type, nc, n_out);
+                if (b != a || c != (type == 11 ? 0 : a)) {
                     ++bad;
-                    std::printf("FAIL table: sm_89/sm_120 differ from sm_86 at type %d ncols %d n_out %d\n", type, nc, n_out);
+                    std::printf("FAIL table: sm_89/sm_120 differ from their tables at type %d ncols %d n_out %d\n", type, nc,
+                                n_out);
                 }
                 if (a != 0 && a != 1 && a != 2 && a != 4) { ++bad; std::printf("FAIL table: rows %d\n", a); }
             }
@@ -270,9 +272,11 @@ int check_tables() {
         ++bad;
         std::printf("FAIL table: the sm_60 table is not the P100's\n");
     }
-    if (native_mmvq_il_rows_for(89, 99, 2, 2560) != 0 || native_mmvq_il_rows_for(89, 12, 5, 2560) != 0) {
+    if (native_mmvq_il_rows_for(89, 99, 2, 2560) != 0 ||
+        native_mmvq_il_rows_for(89, 12, 5, 2560) != native_mmvq_il_rows_for(89, 12, 4, 2560) ||
+        native_mmvq_il_rows_for(89, 12, 9, 2560) != 0) {
         ++bad;
-        std::printf("FAIL table: an unknown type or ncols must be 0\n");
+        std::printf("FAIL table: an unknown type or ncols must be 0, and 5-8 copy the 4-column row\n");
     }
     return bad;
 }

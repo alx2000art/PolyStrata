@@ -1966,8 +1966,9 @@ void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_
     switch (ncols) {
 #define STRATA_IL_CASE(N) case N: native_mmvq_il_kernel<I, N, R><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); break;
         STRATA_IL_CASE(2) STRATA_IL_CASE(3) STRATA_IL_CASE(4)
+        STRATA_IL_CASE(5) STRATA_IL_CASE(6) STRATA_IL_CASE(7) STRATA_IL_CASE(8)
 #undef STRATA_IL_CASE
-        default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 4");
+        default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 8");
     }
 }
 
@@ -3210,7 +3211,7 @@ std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
 
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
-    if (ncols < 2 || ncols > 4) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 4");
+    if (ncols < 2 || ncols > 8) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 8");
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_pointer(x_il);
@@ -3227,7 +3228,7 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
 
 void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
-    if (ncols < 2 || ncols > 4) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 4");
+    if (ncols < 2 || ncols > 8) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 8");
     validate_pointer(x_q8_1);
     validate_pointer(x_il);
     validate_stream(stream);
@@ -3358,7 +3359,7 @@ const std::vector<IlEnvRow>& il_env_rows() {
             if (end == std::string::npos) end = str.size();
             int t = 0, n = 0, r[5] = {0, 0, 0, 0, 0}, used = 0;
             if (std::sscanf(str.substr(pos, end - pos).c_str(), "%d:%d:%d,%d,%d,%d,%d%n", &t, &n, &r[0], &r[1], &r[2], &r[3],
-                            &r[4], &used) >= 7 && n >= 1 && n <= 4) {
+                            &r[4], &used) >= 7 && n >= 1 && n <= 8) {
                 IlEnvRow x{t, n, {}};
                 bool ok = true;
                 for (int i = 0; i < 5; ++i) { ok = ok && (r[i] == 0 || r[i] == 1 || r[i] == 2 || r[i] == 4); x.r[i] = (uint8_t) r[i]; }
@@ -3378,7 +3379,7 @@ const std::vector<IlEnvRow>& il_env_rows() {
 // The rows a warp for a card of compute capability `cc` (major * 10 + minor); 0: native_mmvq's kernels.  Pure, so a test
 // can check every architecture's table without that card.
 int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
-    if (ncols < 1 || ncols > 4) return 0;
+    if (ncols < 1 || ncols > 8) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
     for (const IlEnvRow& e : il_env_rows())
         if (e.type == type && e.ncols == ncols) return e.r[cls];
@@ -3396,7 +3397,12 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     for (const IlArch& a : kIlArch)
         if (a.cc == cc && a.t != nullptr) { t = a.t; n = a.n; }
     for (size_t i = 0; i < n; ++i)
-        if (t[i].type == type) return t[i].r[ncols - 2][cls];
+        if (t[i].type == type) {
+            // 5-8 columns (STRATA_MMVQ_IL_WIDE=1) use the 4-column rows; more rows would multiply the register
+            // footprint of an 8-column kernel, so cap those at 1 until measured.
+            const int r = t[i].r[std::min(ncols, 4) - 2][cls];
+            return ncols > 4 && r > 1 ? 1 : r;
+        }
     return 0;
 }
 namespace {
@@ -3446,8 +3452,18 @@ bool il_arch_ok() {
 }
 }  // namespace
 
+// STRATA_MMVQ_IL_WIDE=1: let native_mmvq_il take 5-8 columns as well (the kernel's q8_1 layout is already sized
+// for 8; the tables only measured 2-4, so 5-8 copy the 4-column row choice).  Off by default while unmeasured.
+static bool il_wide_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVQ_IL_WIDE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
-    if (ncols < 1 || ncols > 4 || !g_multi_exact || !il_arch_ok()) return false;
+    if (ncols < 1 || ncols > 8 || (ncols > 4 && !il_wide_on()) || !g_multi_exact || !il_arch_ok()) return false;
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }

@@ -2704,8 +2704,8 @@ void Engine::alloc() {
     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
     q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
-    // the interleaved copy of at most 4 columns' q8_1 for lin()'s small-batch kernels
-    xil_ = dmalloc(kernels::native_q8_1_il_bytes((q_max + 255) / 256 * 256, 4), "scratch");
+    // the interleaved copy of up to 8 columns' q8_1 for lin()'s small-batch kernels
+    xil_ = dmalloc(kernels::native_q8_1_il_bytes((q_max + 255) / 256 * 256, 8), "scratch");
     // A dense model (no routed experts) has no expert tiles to make mmq_ for, but its prompt batch's dense
     // matrices take the same MMQ products a MoE model's dense matrices already do (lin() asks Mmq::fits for
     // each): the instance and the quantized rows' buffer (mqx_) are all it needs; the experts' buffers stay
@@ -3220,10 +3220,11 @@ void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, 
         if (w.type == kTypeF32) return gemv_f32(fp(w), x, y, w.n_in, w.n_out, per, n, st_);
         return gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, per, n, st_);
     }
-    // 1-4 tokens: native_mmvq_il's interleaved small-batch kernels, bitwise equal to native_mmvq's but hoisting
-    // the weight dequantization over the columns (docs/MMVQ_IL_TABLE.md).  xil_ is the one scratch copy the
-    // interleaved layout needs; each call rewrites it because xq may have been rewritten since the last one.
-    if (g_mmvq_il_ && n >= 1 && n <= 4 && xil_ && w.n_in % 256 == 0 &&
+    // 1-8 tokens: native_mmvq_il's interleaved small-batch kernels, bitwise equal to native_mmvq's but hoisting
+    // the weight dequantization over the columns (docs/MMVQ_IL_TABLE.md; 5-8 columns need STRATA_MMVQ_IL_WIDE=1).
+    // xil_ is the one scratch copy the interleaved layout needs; each call rewrites it because xq may have been
+    // rewritten since the last one.
+    if (g_mmvq_il_ && n >= 1 && n <= 8 && xil_ && w.n_in % 256 == 0 &&
         kernels::native_mmvq_il_supported((int) w.type, n, w.n_out)) {
         if (!xq) {
             if (n >= 2) {

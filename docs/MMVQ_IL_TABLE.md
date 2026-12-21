@@ -1,6 +1,6 @@
 # The interleaved small-batch matvec (STRATA_MMVQ_IL): how to measure a table for your card
 
-The decode and verify windows run their dense projections (2 to 4 tokens at a time) through `native_mmvq_il`, which reads an
+The decode and verify windows run their dense projections (1 to 4 tokens at a time) through `native_mmvq_il`, which reads an
 interleaved copy of the q8_1 activations. Every choice it makes gives the same bits as the plain kernels
 (`STRATA_MMVQ_IL=0` turns the whole path off); only the speed differs. How many matrix rows one warp takes
 (1, 2 or 4, or 0 = use the plain kernel) is a table in `src/kernels/cuda/native_mmvq.cu`, indexed by the
@@ -11,7 +11,7 @@ Which table a card gets:
 | card | table |
 |---|---|
 | sm_86 (Ampere consumer) and sm_120 (Blackwell consumer) | `kIlRowsShared`, measured on an RTX 3060 and an RTX 5070 together (a cell is non-zero only if the worse of the two cards still gains 3%) |
-| sm_89 (Ada) and every other sm_80+ card | `kIlRowsShared` too. Nobody has measured sm_89 yet (we have no such card). |
+| sm_89 (Ada) and every other sm_80+ card | `kIlRowsShared` too (Q3_K's rows are the sm_86/A4000 table until measured on Ada) |
 | sm_75 and older | the path is off; the plain kernels run |
 | a card listed in `kIlArch` | its own table |
 
@@ -27,6 +27,10 @@ Which table a card gets:
    `STRATA_MMVQ_IL_ROWS="23:3:0,0,2,4,4;12:2:0,1,1,1,1"` (the five numbers are the row classes below 2048, 4096, 8192,
    12288 and above; each is 0, 1, 2 or 4). Then A/B the decode: same flags, `STRATA_MMVQ_IL_ROWS` set or unset, 10
    interleaved pairs, medians.
+
+`STRATA_MMVQ_IL_WIDE=1` also lets `native_mmvq_il` run 5-8 columns: it reuses the 4-column row choice (capped at one
+row a warp, since the 8-column kernel's registers are already full) and is off by default until measured.
+`STRATA_MMVQ_IL=0` turns the whole path off, and `STRATA_MMVQ_IL_T1=0` keeps one column on the plain kernels.
 
 The emit rule: per cell, the fastest rows count if it takes at least 3% off the plain kernel's time, else 0; shapes of one
 class that disagree give 0; a class with no measured shape copies its neighbour below.

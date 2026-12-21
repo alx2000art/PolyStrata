@@ -373,8 +373,8 @@ void DFlash2::load(Shards& dg, const void* head_w_dev, uint32_t head_type, int h
     const size_t mmq_need = Mmq::q8_bytes(kContextChunk, taps_ * N_);
     q8x_bytes_ = std::max(q8_need, mmq_need);
     q8x_ = dev_alloc(q8x_bytes_, "dflash2 quant scratch");
-    // the interleaved copy the head's 1-4 rows take through native_mmvq_il
-    xil_ = dev_alloc(kernels::native_q8_1_il_bytes((N_ + 255) / 256 * 256, 4), "dflash2 il scratch");
+    // the interleaved copy the head's 1-8 rows take through native_mmvq_il
+    xil_ = dev_alloc(kernels::native_q8_1_il_bytes((N_ + 255) / 256 * 256, 8), "dflash2 il scratch");
     mmq_ = new Mmq();
 
     ck(cudaStreamSynchronize(cs(stream)), "dflash2 load");
@@ -411,7 +411,7 @@ void DFlash2::linear(const Mat& w, const float* x, float* y, int rows, void* str
         return;
     }
     // the few head rows: the interleaved small-batch kernels, bitwise the same output as native_mmvq
-    if (g_mmvq_il_ && xil_ && rows >= 1 && rows <= 4 && w.n_in % 256 == 0 &&
+    if (g_mmvq_il_ && xil_ && rows >= 1 && rows <= 8 && w.n_in % 256 == 0 &&
         kernels::native_mmvq_il_supported((int) w.type, rows, w.n_out)) {
         if (rows >= 2)
             kernels::native_quantize_q8_1_il(x, q8x_, xil_, w.n_in, rows, stream);
