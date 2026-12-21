@@ -22,6 +22,12 @@ static const bool g_pool_swap_ = [] {
     const char* v = std::getenv("STRATA_POLY_POOL_SWAP");
     return !v || std::strcmp(v, "0") != 0;
 }();
+// STRATA_POLY_MMQ_GRAPH=1: record Mmq's few-row window products in the layer graphs too (the stack pool has
+// room from a prompt's larger product; without one the capture would allocate and fail).
+static const bool g_mmq_graph_ = [] {
+    const char* v = std::getenv("STRATA_POLY_MMQ_GRAPH");
+    return v && v[0] == '1';
+}();
 #include "qwen35.hpp"
 #include "eagle3.hpp"
 #include "dflash2.hpp"
@@ -4565,7 +4571,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // when the rows outgrow what it was sized for (head_key()).  A prompt's few tokens are not a window: they
     // leave no snapshots of the recurrent state, so their launches are others.
     bool replay = opt_.graphs && n <= opt_.window && (windowed_ || n == 1) && !opt_.dump &&
-                  !(mmq_ && n >= mmq_rows_);   // an Mmq product allocates its scratch: not in a recorded launch
+                  (!(mmq_ && n >= mmq_rows_) || g_mmq_graph_);   // Mmq's scratch is allocated per call
     for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
@@ -4898,7 +4904,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
     copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
     const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) n - 1;
-    const bool replay = opt_.graphs && !opt_.dump && !(mmq_ && n >= mmq_rows_);
+    const bool replay = opt_.graphs && !opt_.dump && (!(mmq_ && n >= mmq_rows_) || g_mmq_graph_);
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);
