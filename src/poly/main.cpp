@@ -623,8 +623,9 @@ struct Session {
                         return v != nullptr && v[0] == '1';
                     }();
                     int n_d = 0;
+                    const bool batch = engine.draft_batch();   // DFlash-2: one block pass gives every draft
                     for (int32_t from = (draft_prev && !history.empty()) ? history.back() : t;
-                         n_d < std::min(most, block_window) - 1 && guesses.wants(n_d); from = d[n_d++]) {
+                         n_d < std::min(most, block_window) - 1 && (batch || guesses.wants(n_d)); from = d[n_d++]) {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
@@ -632,7 +633,7 @@ struct Session {
                             ++r.eagle_seed_tot;
                             if (d[0] == t) ++r.eagle_seed_hit;
                         }
-                        if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                        if (!guesses.takes(n_d, p, ms_since(asked_at), batch)) break;
                     }
                     use = policy.choose(1 + n_d, k, match);
                 }

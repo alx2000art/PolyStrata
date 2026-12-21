@@ -394,7 +394,9 @@ void DFlash2::linear(const Mat& w, const float* x, float* y, int rows, void* str
         gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, w.n_out, rows, stream);
         return;
     }
-    if (mmq_ && rows >= kStageRows && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
+    // a block has 16 rows: Mmq's tensor cores read a Q4_0 matrix once there, while native_mmvq takes two
+    // launches of 8 columns (the context's chunks use Mmq as well; the head's few rows stay on native_mmvq)
+    if (mmq_ && rows >= 16 && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
         Mmq::quantize(x, nullptr, q8x_, (int) w.type, w.n_in, w.n_in, rows, stream);
         mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, q8x_, nullptr, nullptr, rows, rows, y, w.n_out, stream);
         return;

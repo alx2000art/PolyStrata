@@ -335,6 +335,9 @@ public:
     /// The tokens of a block's window: the known one and its guesses.  A block drafter with more rows (DFlash-2)
     /// takes the whole engine window; the nextn block's guesses are four tokens.
     int block_window() const;
+    /// Whether draft() computes a round's whole block on its first call (DFlash-2): later calls are cached, so
+    /// asking the rest of the block's guesses costs nothing.
+    bool draft_batch() const { return dflash2_ != nullptr; }
     void window(const int32_t* tokens, int t);
     const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
     void keep(int n);

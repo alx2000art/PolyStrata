@@ -106,8 +106,14 @@ public:
     }
 
     /// The block's guess after n others, right with probability p; asking took `ms`.  Returns whether it joins
-    /// the window.
-    bool takes(int n, double p, double ms) {
+    /// the window.  A batch drafter (DFlash-2) produces the round's whole block in its first call: the guesses
+    /// after that are cached and free, so no confidence or ask-cost gate applies to them.
+    bool takes(int n, double p, double ms, bool batch = false) {
+        if (batch && n > 0) {
+            sure_ *= p;
+            tokens_ += sure_;
+            return true;
+        }
         ask_ms_ = fresh(asked_at_) ? ask_ms_ + 0.1 * (std::min(ms, 2.0 * ask_ms_) - ask_ms_) : ms;
         asked_at_ = round_;
         ++asked_;
@@ -116,7 +122,7 @@ public:
             tokens_ += sure_;
             return true;
         }
-        if (sure_ * round_ms(n + 1) <= tokens_ * more_ * one_) return false;
+        if (!batch && sure_ * round_ms(n + 1) <= tokens_ * more_ * one_) return false;
         tokens_ += sure_;
         return true;
     }
