@@ -921,6 +921,7 @@ protected:
 
     // A prompt batch's MoE (moe_rows).  A row is a token and one of the experts it routes to.
     std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' types
+    int mmq_rows_ = kStageRows;  ///< lin() takes Mmq from this many tokens (a window's few rows can use it too)
     float *gu_ = nullptr, *hx_ = nullptr, *dx_ = nullptr;   ///< the rows' gate|up, hidden and down values
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void *mqm_ = nullptr, *mqm2_ = nullptr;                 ///< the same rows in expert_mma's own per-32 format

@@ -2,12 +2,14 @@
 // muse-glimmer graph (src/models/muse-glimmer.cpp).
 #include "museglimmer.hpp"
 
+#include "mmq.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -37,6 +39,8 @@ void MuseGlimmer::load_geometry() {
         return *v;
     };
     gelu_ = false;   // the FFN is SwiGLU: silu(gate) * up
+    if (const char* v = std::getenv("STRATA_POLY_MMQ_ROWS"); v && *v)
+        mmq_rows_ = std::max(2, std::atoi(v));   // a window's few rows through Mmq (unrecorded launches)
     n_head_ = shape_i("attention.head_count");
     n_kv_ = shape_i("attention.head_count_kv");
     head_dim_ = shape_i("attention.key_length");
@@ -476,7 +480,8 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     dbg("ffn_in", il, xn_, n_embd_);
     lin(B.ffn_gate, xn_, g_, n, xq_);
     lin(B.ffn_up, xn_, u_, n, xq_);
-    if (n < kStageRows && B.ffn_down.type != kTypeF32 && B.ffn_down.type != kTypeBF16) {
+    const bool down_mmq = mmq_ && n >= mmq_rows_ && Mmq::fits((int) B.ffn_down.type, B.ffn_down.n_out, B.ffn_down.n_in);
+    if (n < kStageRows && !down_mmq && B.ffn_down.type != kTypeF32 && B.ffn_down.type != kTypeBF16) {
         // a few tokens: the SwiGLU and its Q8_1 in one launch a chunk of at most 8 rows (native_mmvq's columns),
         // feeding the down projection directly (q8_ is sized for the widest input the model's lin() gets)
         const size_t token = kernels::native_q8_1_bytes(n_ff_);
