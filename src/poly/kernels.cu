@@ -1820,6 +1820,25 @@ template <int ahead> __device__ __forceinline__ void flash_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(ahead));
 #endif
 }
+
+// 16 or 8 bytes from global to shared memory or zeros where `whole` is false, as flash_copy's cp.async group.
+__device__ __forceinline__ void flash_copy16(void* dst, const void* src, bool whole) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(whole ? 16 : 0));
+#else
+    *reinterpret_cast<uint4*>(dst) = whole ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
+#endif
+}
+
+__device__ __forceinline__ void flash_copy8(void* dst, const void* src, bool whole) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+                 :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(whole ? 8 : 0));
+#else
+    *reinterpret_cast<uint2*>(dst) = whole ? *reinterpret_cast<const uint2*>(src) : make_uint2(0, 0);
+#endif
+}
 #endif
 
 // attend_batch() for heads of 64 values in groups of 4 (LFM2's), the way FlashAttention-2 goes: a launch block takes
@@ -1944,21 +1963,33 @@ attn_flash64_kernel(const float* __restrict__ q, const half* __restrict__ kcache
 // of 16 heads (G = 16), and walks the keys 64 at a time.  The walk starts at a multiple of 64, so a token's keys go
 // in the same blocks whatever tokens the call has beside it: a block it attends none of changes none of its sums.
 // The two buffers of keys and values take 68 KiB, past the 48 a block has without asking: the launch asks for them
-// (attend_batch()).
+// (attend_batch()).  The Q8 flavor prefetches a block's q8_0 codes and scales into 17 KiB of shared staging, then
+// dequantizes them into the same fp16 buffers while the previous block is computed: the tensor cores only read fp16.
 constexpr int FLASH128_KEYS = 64, FLASH128_ROW = 128 + 8;
 constexpr int FLASH128_SMEM = 2 * 2 * FLASH128_KEYS * FLASH128_ROW * int(sizeof(half));
+constexpr int FLASH128_Q8_STG =
+    2 * FLASH128_KEYS * (128 + (128 / 32) * 2);   // K/V codes and their 32-value scales, one key block
+constexpr int FLASH128_Q8_SMEM = FLASH128_SMEM + FLASH128_Q8_STG;
 template <int G> constexpr int kFlash128Tokens = G == 8 ? 16 : 8;
 
-template <int G>
+template <int G, bool Q8 = false>
 __global__ void __launch_bounds__(8 * WARP)
 attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
+                     const int8_t* __restrict__ kcodes, const uint16_t* __restrict__ kscales,
+                     const int8_t* __restrict__ vcodes, const uint16_t* __restrict__ vscales,
                      float* __restrict__ out, int rows, int n_head, int kv_heads, long long pos, float scale_log2,
                      int window, int ring) {
 #if STRATA_POLY_MMA
     constexpr int DIM = 128, KEYS = FLASH128_KEYS, ROW = FLASH128_ROW, TOKENS = kFlash128Tokens<G>;
+    constexpr int SCALES = DIM / 32;
     extern __shared__ __align__(16) half flash_sm[];
     half(*ks)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm);
     half(*vs)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm + 2 * KEYS * ROW);
+    uint8_t* stg = reinterpret_cast<uint8_t*>(flash_sm + 4 * KEYS * ROW);
+    int8_t* sk = reinterpret_cast<int8_t*>(stg);
+    uint16_t* sks = reinterpret_cast<uint16_t*>(sk + KEYS * DIM);
+    int8_t* sv = reinterpret_cast<int8_t*>(sks + KEYS * SCALES);
+    uint16_t* svs = reinterpret_cast<uint16_t*>(sv + KEYS * DIM);
     const int g = blockIdx.y, t0 = blockIdx.x * TOKENS, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
     const int gid = lane / 4, tig = lane % 4;
     // the thread's rows gid and gid + 8: the heads gid and gid + 8 of one token (G = 16), or the head gid of the
@@ -1991,18 +2022,80 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
         }
         flash_commit();
     };
+    // Q8: copy the next key block's codes (16 bytes a thread) and scales (8 bytes) into shared staging asynchronously.
+    const auto prefetch_q8 = [&](long long k0) {
+        for (int i = int(threadIdx.x); i < KEYS * (DIM / 16); i += 8 * WARP) {
+            const int r = i / (DIM / 16), seg = i % (DIM / 16);
+            const long long key = k0 + r;
+            const bool whole = key >= lo && key < hi;
+            const size_t row = whole ? size_t(ring > 0 ? key % ring : key) : 0;
+            const size_t at = (row * kv_heads + g) * DIM + seg * 16;
+            flash_copy16(sk + r * DIM + seg * 16, whole ? kcodes + at : kcodes, whole);
+            flash_copy16(sv + r * DIM + seg * 16, whole ? vcodes + at : vcodes, whole);
+        }
+        for (int j = int(threadIdx.x); j < 2 * KEYS; j += 8 * WARP) {
+            const bool is_k = j < KEYS;
+            const int r = is_k ? j : j - KEYS;
+            const long long key = k0 + r;
+            const bool whole = key >= lo && key < hi;
+            const size_t row = whole ? size_t(ring > 0 ? key % ring : key) : 0;
+            const uint16_t* src = is_k ? kscales : vscales;
+            uint16_t* dst = is_k ? sks : svs;
+            const size_t at = (row * kv_heads + g) * SCALES;
+            flash_copy8(dst + r * SCALES, whole ? src + at : src, whole);
+        }
+        flash_commit();
+    };
+    // Q8: one thread dequantizes one 32-value block of a row of K and one of V into the fp16 buffer.
+    const auto dequant_q8 = [&](int buf) {
+        const int tid = int(threadIdx.x);
+        if (tid >= KEYS * SCALES) return;
+        const int r = tid / SCALES, blk = tid % SCALES;
+        const auto put = [&](const int8_t* codes, const uint16_t* scales, half* dst) {
+            const uint4 a = *reinterpret_cast<const uint4*>(codes + r * DIM + blk * 32);
+            const uint4 b = *reinterpret_cast<const uint4*>(codes + r * DIM + blk * 32 + 16);
+            const float d = __half2float(__ushort_as_half(scales[r * SCALES + blk]));
+            const uint32_t wv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            uint4* dst4 = reinterpret_cast<uint4*>(dst);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const auto pair = [&](uint32_t v) {
+                    const int c0 = int(int8_t(v & 0xffu)), c1 = int(int8_t((v >> 8) & 0xffu));
+                    const int c2 = int(int8_t((v >> 16) & 0xffu)), c3 = int(int8_t((v >> 24) & 0xffu));
+                    return make_uint2(half2_bits(float(c0) * d, float(c1) * d),
+                                      half2_bits(float(c2) * d, float(c3) * d));
+                };
+                const uint2 p0 = pair(wv[2 * q]), p1 = pair(wv[2 * q + 1]);
+                dst4[q] = make_uint4(p0.x, p0.y, p1.x, p1.y);
+            }
+        };
+        put(sk, sks, ks[buf][r] + blk * 32);
+        put(sv, svs, vs[buf][r] + blk * 32);
+    };
     const long long first = lo / KEYS * KEYS;
-    fetch(0, first);
+    if constexpr (Q8) {
+        prefetch_q8(first);
+        flash_wait<0>();
+        __syncthreads();
+        dequant_q8(0);
+        __syncthreads();
+    } else {
+        fetch(0, first);
+    }
     int buf = 0;
     for (long long k0 = first; k0 < hi; k0 += KEYS, buf ^= 1) {
-        __syncthreads();   // the buffer the last block was worked on in is free
-        if (k0 + KEYS < hi) {
-            fetch(buf ^ 1, k0 + KEYS);
-            flash_wait<1>();
+        if constexpr (Q8) {
+            if (k0 + KEYS < hi) prefetch_q8(k0 + KEYS);   // runs beside the tensor-core work below
         } else {
-            flash_wait<0>();
+            __syncthreads();   // the buffer the last block was worked on in is free
+            if (k0 + KEYS < hi) {
+                fetch(buf ^ 1, k0 + KEYS);
+                flash_wait<1>();
+            } else {
+                flash_wait<0>();
+            }
+            __syncthreads();
         }
-        __syncthreads();
         float s[8][4];
         for (int n = 0; n < 8; ++n) {
             s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
@@ -2049,6 +2142,14 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
                 mma16816(o[n + 1], pa, b + 2);
             }
         }
+        if constexpr (Q8) {
+            if (k0 + KEYS < hi) {
+                flash_wait<0>();
+                __syncthreads();
+                dequant_q8(buf ^ 1);
+                __syncthreads();
+            }
+        }
     }
     for (int i = 0; i < 2; ++i) {
         l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
@@ -2059,8 +2160,8 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
             *reinterpret_cast<float2*>(y + 8 * n) = make_float2(o[n][2 * i] / l[i], o[n][2 * i + 1] / l[i]);
     }
 #else
-    (void) q, (void) kcache, (void) vcache, (void) out, (void) rows, (void) n_head, (void) kv_heads, (void) pos,
-        (void) scale_log2, (void) window, (void) ring;   // never launched without the tensor cores
+    (void) q, (void) kcache, (void) vcache, (void) kcodes, (void) kscales, (void) vcodes, (void) vscales, (void) out,
+        (void) rows, (void) n_head, (void) kv_heads, (void) pos, (void) scale_log2, (void) window, (void) ring;
 #endif
 }
 
@@ -2843,11 +2944,22 @@ size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim) {
     return size_t(chunk) * n_head * grid(size_t(max_rows), SPLIT_KEYS) * (dim + 2);
 }
 
+// STRATA_POLY_FLASH128_Q8=1: let attn_flash128_kernel read a q8_0 KV cache by dequantizing the fetched codes into
+// the shared fp16 buffers (off until measured against the cuBLAS dequant path).
+static bool flash128_q8_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_FLASH128_Q8");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
                   float* score, size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads,
                   float scale, void* stream, int window, int ring, bool whole, Kvq8 kq8, Kvq8 vq8, uint16_t* kwork,
                   uint16_t* vwork, size_t work_halves) {
     const int per = n_head / kv_heads, width = kv_heads * dim;
+    const bool kq = kq8.codes != nullptr, vq = vq8.codes != nullptr;
     // The fp16-only dim==64 fast path reads the fp16 caches, which are null under q8 (a q8 cache is load-restricted
     // to qwen35moe's head_dim 128, so it never reaches here); guard explicitly so it is provably not taken for q8.
     if (dim == 64 && per == 4 && window == 0 && ring == 0 && !whole && kq8.codes == nullptr && vq8.codes == nullptr &&
@@ -2857,32 +2969,56 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             scale * 1.44269504f);
         return;
     }
-    if (dim == 128 && (per == 8 || per == 16) && !whole && kq8.codes == nullptr && vq8.codes == nullptr &&
-        kernels_ptx() >= 80) {
+    const bool flash_q8 = kq && vq && flash128_q8_on();
+    if (dim == 128 && (per == 8 || per == 16) && !whole && kernels_ptx() >= 80 &&
+        ((!kq && !vq) || flash_q8)) {
         // the device's own setting: asked on whichever card the call is for
         if (per == 8) {
-            const cudaError_t e = cudaFuncSetAttribute(attn_flash128_kernel<8>,
-                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_SMEM);
-            if (e != cudaSuccess)
-                throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
-            attn_flash128_kernel<8><<<dim3(grid(rows, kFlash128Tokens<8>), kv_heads), 8 * WARP, FLASH128_SMEM,
-                                       cs(stream)>>>(q, (const half*) kcache, (const half*) vcache, out, rows, n_head,
-                                                     kv_heads, (long long) pos, scale * 1.44269504f, window, ring);
+            if (flash_q8) {
+                const cudaError_t e = cudaFuncSetAttribute(attn_flash128_kernel<8, true>,
+                                                           cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_Q8_SMEM);
+                if (e != cudaSuccess)
+                    throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
+                attn_flash128_kernel<8, true><<<dim3(grid(rows, kFlash128Tokens<8>), kv_heads), 8 * WARP,
+                                                   FLASH128_Q8_SMEM, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8.codes, kq8.scales, vq8.codes, vq8.scales, out, rows, n_head, kv_heads,
+                    (long long) pos, scale * 1.44269504f, window, ring);
+            } else {
+                const cudaError_t e = cudaFuncSetAttribute(attn_flash128_kernel<8>,
+                                                           cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_SMEM);
+                if (e != cudaSuccess)
+                    throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
+                attn_flash128_kernel<8><<<dim3(grid(rows, kFlash128Tokens<8>), kv_heads), 8 * WARP, FLASH128_SMEM,
+                                           cs(stream)>>>(q, (const half*) kcache, (const half*) vcache, nullptr,
+                                                         nullptr, nullptr, nullptr, out, rows, n_head, kv_heads,
+                                                         (long long) pos, scale * 1.44269504f, window, ring);
+            }
         } else {
-            const cudaError_t e = cudaFuncSetAttribute(attn_flash128_kernel<16>,
-                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_SMEM);
-            if (e != cudaSuccess)
-                throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
-            attn_flash128_kernel<16><<<dim3(grid(rows, kFlash128Tokens<16>), kv_heads), 8 * WARP, FLASH128_SMEM,
-                                        cs(stream)>>>(q, (const half*) kcache, (const half*) vcache, out, rows, n_head,
-                                                      kv_heads, (long long) pos, scale * 1.44269504f, window, ring);
+            if (flash_q8) {
+                const cudaError_t e = cudaFuncSetAttribute(attn_flash128_kernel<16, true>,
+                                                           cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_Q8_SMEM);
+                if (e != cudaSuccess)
+                    throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
+                attn_flash128_kernel<16, true><<<dim3(grid(rows, kFlash128Tokens<16>), kv_heads), 8 * WARP,
+                                                    FLASH128_Q8_SMEM, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8.codes, kq8.scales, vq8.codes, vq8.scales, out, rows, n_head, kv_heads,
+                    (long long) pos, scale * 1.44269504f, window, ring);
+            } else {
+                const cudaError_t e = cudaFuncSetAttribute(attn_flash128_kernel<16>,
+                                                           cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_SMEM);
+                if (e != cudaSuccess)
+                    throw std::runtime_error(std::string("attend_batch: shared memory: ") + cudaGetErrorString(e));
+                attn_flash128_kernel<16><<<dim3(grid(rows, kFlash128Tokens<16>), kv_heads), 8 * WARP, FLASH128_SMEM,
+                                            cs(stream)>>>(q, (const half*) kcache, (const half*) vcache, nullptr,
+                                                          nullptr, nullptr, nullptr, out, rows, n_head, kv_heads,
+                                                          (long long) pos, scale * 1.44269504f, window, ring);
+            }
         }
         return;
     }
     const cublasHandle_t h = (cublasHandle_t) blas;
     const float one = 1.0f, zero = 0.0f;
     const long long last = whole ? pos + rows - 1 : -1;
-    const bool kq = kq8.codes != nullptr, vq = vq8.codes != nullptr;
     // the rows a q8 workspace holds: a block of keys larger than this is split into more products
     const int work_rows = width > 0 ? (int) std::min<size_t>(work_halves / (size_t) width, (size_t) INT_MAX) : 0;
     if (kq && (kwork == nullptr || work_rows < 1))

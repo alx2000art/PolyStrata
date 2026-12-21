@@ -139,6 +139,8 @@ correctness is unchanged.  The drafter needs one card and no `--batch`.
   step; `--window` only helps where the n-gram lookup repeats the prompt's own text.
 - `--kv q8_0` is supported: keys and values are ggml Q8_0 (int8 codes and one fp16 scale a 32-value block); the
   window layers' rings stay fixed and the full layers grow with the context.  The FlashAttention-2 prompt path runs
-  on fp16 caches; a q8 cache takes the cuBLAS dequantizing path.
+  on fp16 caches; a q8 cache takes the cuBLAS dequantizing path, or `STRATA_POLY_FLASH128_Q8=1` makes the dim128
+  FlashAttention-2 kernel fetch the q8 codes and scales and dequantize them into its shared fp16 buffers (still
+  being measured; off by default).
 - The dense weights cannot be split with the CPU: a file whose arena does not fit VRAM is refused at load with
   "no VRAM for the dense weights".
