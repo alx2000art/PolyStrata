@@ -477,9 +477,13 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     lin(B.ffn_gate, xn_, g_, n, xq_);
     lin(B.ffn_up, xn_, u_, n, xq_);
     if (n < kStageRows && B.ffn_down.type != kTypeF32 && B.ffn_down.type != kTypeBF16) {
-        // a few tokens: the SwiGLU and its Q8_1 in one launch, feeding the down projection directly (q8_ is sized
-        // for the widest input the model's lin() gets, at least n_ff_)
-        kernels::native_swiglu_quantize_q8_1(g_, u_, q8_, n_ff_, n, st_);
+        // a few tokens: the SwiGLU and its Q8_1 in one launch a chunk of at most 8 rows (native_mmvq's columns),
+        // feeding the down projection directly (q8_ is sized for the widest input the model's lin() gets)
+        const size_t token = kernels::native_q8_1_bytes(n_ff_);
+        for (int at = 0; at < n; at += 8)
+            kernels::native_swiglu_quantize_q8_1(g_ + (size_t) at * n_ff_, u_ + (size_t) at * n_ff_,
+                                                 (uint8_t*) q8_ + (size_t) at * token, n_ff_, std::min(8, n - at),
+                                                 st_);
         lin(B.ffn_down, h_, fo_, n, q8_);
     } else {
         swiglu_clamp(g_, u_, h_, n * n_ff_, INFINITY, st_);
