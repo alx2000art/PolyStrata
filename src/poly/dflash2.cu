@@ -14,6 +14,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -26,6 +27,11 @@ namespace {
 constexpr int kTopK = 16;
 constexpr int kMaxBlock = 16;
 constexpr int kContextChunk = 64;
+
+static const bool g_mmvq_il_ = [] {
+    const char* v = std::getenv("STRATA_MMVQ_IL");
+    return v == nullptr || v[0] != '0';
+}();
 
 // ---- device kernels ----
 
@@ -177,6 +183,7 @@ void DFlash2::release() {
     logits_ = hp_ = top_val_ = nullptr;
     top_idx_ = nullptr;
     q8x_ = nullptr;
+    xil_ = nullptr;
     q8x_bytes_ = 0;
     vram_bytes_ = 0;
     cached_d_ = 0;
@@ -366,6 +373,8 @@ void DFlash2::load(Shards& dg, const void* head_w_dev, uint32_t head_type, int h
     const size_t mmq_need = Mmq::q8_bytes(kContextChunk, taps_ * N_);
     q8x_bytes_ = std::max(q8_need, mmq_need);
     q8x_ = dev_alloc(q8x_bytes_, "dflash2 quant scratch");
+    // the interleaved copy the head's 1-4 rows take through native_mmvq_il
+    xil_ = dev_alloc(kernels::native_q8_1_il_bytes((N_ + 255) / 256 * 256, 4), "dflash2 il scratch");
     mmq_ = new Mmq();
 
     ck(cudaStreamSynchronize(cs(stream)), "dflash2 load");
@@ -399,6 +408,16 @@ void DFlash2::linear(const Mat& w, const float* x, float* y, int rows, void* str
     if (mmq_ && rows >= 16 && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
         Mmq::quantize(x, nullptr, q8x_, (int) w.type, w.n_in, w.n_in, rows, stream);
         mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, q8x_, nullptr, nullptr, rows, rows, y, w.n_out, stream);
+        return;
+    }
+    // the few head rows: the interleaved small-batch kernels, bitwise the same output as native_mmvq
+    if (g_mmvq_il_ && xil_ && rows >= 1 && rows <= 4 && w.n_in % 256 == 0 &&
+        kernels::native_mmvq_il_supported((int) w.type, rows, w.n_out)) {
+        if (rows >= 2)
+            kernels::native_quantize_q8_1_il(x, q8x_, xil_, w.n_in, rows, stream);
+        else
+            kernels::native_quantize_q8_1(x, q8x_, w.n_in, 1, stream);
+        kernels::native_mmvq_il((int) w.type, w.p, q8x_, xil_, y, w.n_in, w.n_out, rows, stream);
         return;
     }
     const size_t per = kernels::native_q8_1_bytes(w.n_in);

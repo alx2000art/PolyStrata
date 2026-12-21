@@ -28,6 +28,12 @@ static const bool g_mmq_graph_ = [] {
     const char* v = std::getenv("STRATA_POLY_MMQ_GRAPH");
     return v && v[0] == '1';
 }();
+// STRATA_MMVQ_IL=0: keep lin()'s 1-4 column products on the plain native_mmvq kernels.  The interleaved small-batch
+// kernels give bitwise the same output (docs/MMVQ_IL_TABLE.md); this only turns them off for an A/B.
+static const bool g_mmvq_il_ = [] {
+    const char* v = std::getenv("STRATA_MMVQ_IL");
+    return v == nullptr || v[0] != '0';
+}();
 #include "qwen35.hpp"
 #include "eagle3.hpp"
 #include "dflash2.hpp"
@@ -384,7 +390,17 @@ struct Engine::Swap {
 
 Engine::Engine() = default;
 
-int Engine::block_window() const { return dflash2_ ? std::min(opt_.window, 8) : 4; }
+int Engine::block_window() const {
+    if (!dflash2_) return 4;
+    // DFlash-2's block yields up to 15 drafts, but the target's 1-4 column products take the interleaved kernels
+    // (native_mmvq_il) and the 5-8 column ones read the same weights again on the plain path: four tokens is the
+    // window whose rounds pay.  STRATA_POLY_DFLASH_WINDOW=2..8 overrides it for an A/B.
+    static const int want = [] {
+        const char* v = std::getenv("STRATA_POLY_DFLASH_WINDOW");
+        return v && *v ? std::clamp(std::atoi(v), 2, 8) : 4;
+    }();
+    return std::min(opt_.window, want);
+}
 
 Engine::~Engine() {
     next_.reset();
@@ -2688,6 +2704,8 @@ void Engine::alloc() {
     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
     q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
+    // the interleaved copy of at most 4 columns' q8_1 for lin()'s small-batch kernels
+    xil_ = dmalloc(kernels::native_q8_1_il_bytes((q_max + 255) / 256 * 256, 4), "scratch");
     // A dense model (no routed experts) has no expert tiles to make mmq_ for, but its prompt batch's dense
     // matrices take the same MMQ products a MoE model's dense matrices already do (lin() asks Mmq::fits for
     // each): the instance and the quantized rows' buffer (mqx_) are all it needs; the experts' buffers stay
@@ -3201,6 +3219,24 @@ void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, 
         }
         if (w.type == kTypeF32) return gemv_f32(fp(w), x, y, w.n_in, w.n_out, per, n, st_);
         return gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, per, n, st_);
+    }
+    // 1-4 tokens: native_mmvq_il's interleaved small-batch kernels, bitwise equal to native_mmvq's but hoisting
+    // the weight dequantization over the columns (docs/MMVQ_IL_TABLE.md).  xil_ is the one scratch copy the
+    // interleaved layout needs; each call rewrites it because xq may have been rewritten since the last one.
+    if (g_mmvq_il_ && n >= 1 && n <= 4 && xil_ && w.n_in % 256 == 0 &&
+        kernels::native_mmvq_il_supported((int) w.type, n, w.n_out)) {
+        if (!xq) {
+            if (n >= 2) {
+                kernels::native_quantize_q8_1_il(x, q8_, xil_, w.n_in, n, st_);
+            } else {
+                kernels::native_quantize_q8_1(x, q8_, w.n_in, 1, st_);
+            }
+            xq = q8_;
+        } else if (n >= 2) {
+            kernels::native_q8_1_interleave(xq, xil_, w.n_in, n, st_);
+        }
+        kernels::native_mmvq_il((int) w.type, w.p, xq, xil_, y, w.n_in, w.n_out, n, st_);
+        return;
     }
     // a prompt batch: llama.cpp's matrix-matrix kernels read the weights once for all the tokens
     if (mmq_ && n >= mmq_rows_ && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
@@ -6086,7 +6122,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         OnCard here(device_, split_);
         if (token < 0 || token >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
         if (i == 0) embed(token, df2_emb_);   // the anchor's raw embedding row (the block's row 0)
-        const int max_d = std::max(1, std::min(opt_.window - 1, dflash2_->block_size() - 1));
+        const int max_d = std::max(1, std::min(block_window() - 1, dflash2_->block_size() - 1));
         return dflash2_->draft(token, df2_emb_, pos_, i, max_d, prob, st_);
     }
     if (eagle3_) {

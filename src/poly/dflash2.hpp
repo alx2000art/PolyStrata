@@ -86,6 +86,7 @@ private:
     float *logits_ = nullptr, *hp_ = nullptr, *top_val_ = nullptr;
     int32_t* top_idx_ = nullptr;
     void* q8x_ = nullptr;
+    void* xil_ = nullptr;   ///< the interleaved q8_1 copy for the few head rows
     size_t q8x_bytes_ = 0;
     size_t vram_bytes_ = 0;
 

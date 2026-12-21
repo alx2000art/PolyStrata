@@ -914,7 +914,7 @@ protected:
     size_t bf16_max_ = 0;      ///< that matrix's values
     float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *d_ = nullptr, *rl_ = nullptr,
           *logits_ = nullptr;
-    void *xq_ = nullptr, *q8_ = nullptr;
+    void *xq_ = nullptr, *q8_ = nullptr, *xil_ = nullptr;
 
     // pinned host buffers
     float *h_r_ = nullptr, *h_rl_ = nullptr, *h_x_ = nullptr, *h_cpu_ = nullptr, *h_logits_ = nullptr;
