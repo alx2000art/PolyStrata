@@ -4559,7 +4559,9 @@ class Service:
         if self.drop_oldest:
             messages, ids = self.drop_oldest_turns(messages, tools, kwargs, ids, max_new)
             encoded_ids = ids
-        if force and kwargs.get("enable_thinking", True) is False:
+        if force and (kwargs.get("enable_thinking", True) is False or self.call_format == "muse"):
+            # Muse's forced call opens the tool message after the prompt's <|start|>assistant (it cannot be appended
+            # to the to=user header a wrapped thinking leaves), so it goes in at once and skips thinking.
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -4882,7 +4884,7 @@ class Service:
                 out.append(ev)
             return out
         opening = []                                    # without thinking the prompt ends with the forced opening:
-        if force and not thinking:                      # the parser reads it as if the model had written it
+        if force and (not thinking or self.call_format == "muse"):   # the parser reads it as if the model wrote it
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
@@ -5520,10 +5522,14 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break
+        # The call ids and the tool messages' names let a template that names its tool answers (Muse's to=<tool>
+        # messages) find them; templates that ignore them read the same history as before.
         messages.append({"role": "assistant", "content": "".join(text).strip(),
                          **({"reasoning_content": "".join(reasoning).strip()} if reasoning else {}),
-                         "tool_calls": [{"function": {"name": c.name, "arguments": c.arguments}} for c in calls]})
-        messages += [{"role": "tool", "content": r} for r in results]
+                         "tool_calls": [{"id": c.id, "function": {"name": c.name, "arguments": c.arguments}}
+                                        for c in calls]})
+        messages += [{"role": "tool", "content": r, "name": c.name, "tool_call_id": c.id}
+                     for c, r in zip(calls, results)]
         try:
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
         except ClientGone:                                      # #1999: the client left while a picture was prepared
@@ -6711,7 +6717,7 @@ def make_handler(svc: Service):
                 tools = None
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
-            force = forced_call(req.get("tool_choice"), tools)      # a bad value is a 400 before anything is sent
+            force = forced_call(req.get("tool_choice"), tools, svc.call_format)   # a bad value is a 400 before anything is sent
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and (tools or req.get("strata_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
@@ -6962,7 +6968,7 @@ def make_handler(svc: Service):
                 tools = None
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
-            force = forced_call(req.get("tool_choice"), tools)        # "any" / {"type": "tool", "name": N}
+            force = forced_call(req.get("tool_choice"), tools, svc.call_format)  # "any" / {"type": "tool", "name": N}
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences

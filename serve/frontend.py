@@ -16,6 +16,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 from __future__ import annotations
 
 import ast
+import html
 import json
 import logging
 import os
@@ -91,26 +92,41 @@ class ChatTemplate:
         def calls_supported(count):
             calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}}
                      for i in range(count)]
+            ids = [f"strata_caps_id_{i}" for i in range(count)]
             messages = [user, {"role": "assistant", "content": "",
-                               "tool_calls": [{"function": call} for call in calls]}]
+                               "tool_calls": [{"id": cid, "function": call} for cid, call in zip(ids, calls)]}]
             replies = [f"strata_caps_result_{i}" for i in range(count)]
-            messages += [{"role": "tool", "content": reply} for reply in replies] + [user]
+            messages += [{"role": "tool", "content": reply, "name": call["name"], "tool_call_id": cid}
+                         for cid, call, reply in zip(ids, calls, replies)] + [user]
             prompt = render(messages, tools)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
             bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
                                 prompt, re.S)
-            try:
-                parsed = [parse_tool_call(body) for body in bodies]
-            except ValueError:
+            if bodies:
+                try:
+                    parsed = [parse_tool_call(body) for body in bodies]
+                except ValueError:
+                    return False
+                return [{"name": call.name, "arguments": call.arguments} for call in parsed] == calls \
+                    and all(reply in prompt for reply in replies)
+            # Muse-Glimmer's own form (atem): <atem:invoke name="..."> with <atem:parameter> children
+            invokes = re.findall(r'<atem:invoke\s+name="(strata_caps_call_\d+)">(.*?)</atem:invoke>', prompt, re.S)
+            if not invokes:
                 return False
-            return [{"name": call.name, "arguments": call.arguments} for call in parsed] == calls \
-                and all(reply in prompt for reply in replies)
+            got = []
+            for name, body in invokes:
+                args = dict(re.findall(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', body, re.S))
+                got.append({"name": name, "arguments": args})
+            return got == calls and all(reply in prompt for reply in replies)
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
-        return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
+        xml_tools = all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description",
+                                                   "<tool_call>", "<function="))
+        atem_tools = all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description",
+                                                    "<atem:function_calls>", "<atem:invoke"))
+        return {"supports_tools": xml_tools or atem_tools,
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -722,6 +738,44 @@ CALL_END = "</tool_call>"
 # (the server's stop token, never fed to the parser).
 MUSE_MSG = "<|message|>"
 MUSE_MSG_END = "<|eom|>"
+# Muse's tool calls: a message addressed to the tool (to=<tool name><|message|>) holds an <atem:function_calls>
+# block of <atem:invoke name="..."> calls whose arguments are <atem:parameter name="...">value</atem:parameter>.
+# The model's tokenizer_config.json response_template parses the values as JSON with allow_non_json and strip=false,
+# so a declared string keeps its spaces and newlines as written.
+ATEM_CALLS = "<atem:function_calls>"
+ATEM_CALLS_END = "</atem:function_calls>"
+ATEM_INVOKE = "<atem:invoke"
+ATEM_INVOKE_END = "</atem:invoke>"
+ATEM_PARAM = "<atem:parameter"
+ATEM_PARAM_END = "</atem:parameter>"
+
+
+def _muse_recipient(header: str) -> str | None:
+    """The recipient of a Muse message header: ` to=user`, ` to=self`, ` to=commentary` or ` to=<tool name>`."""
+    m = re.search(r"(?:^|\s)to=\s*([^\s<]+)", header)
+    return m.group(1) if m else None
+
+
+def _atem_attr(tag: str) -> str | None:
+    """The `name` attribute of an atem opening tag, with the template's entities decoded."""
+    m = re.search(r'\bname\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', tag)
+    if not m:
+        return None
+    return html.unescape(m.group(1) if m.group(1) is not None else m.group(2))
+
+
+def atem_param_end(text: str, final: bool = False) -> int:
+    """Where an <atem:parameter> value ends: a `</atem:parameter>` followed (after whitespace) by the next
+    `<atem:parameter` or `</atem:invoke>` - a value that contains the closing tag as text stays whole."""
+    at = text.find(ATEM_PARAM_END)
+    while at >= 0:
+        after = text[at + len(ATEM_PARAM_END):].lstrip()
+        if after.startswith((ATEM_PARAM, ATEM_INVOKE_END)):
+            return at
+        if not after or ATEM_PARAM.startswith(after) or ATEM_INVOKE_END.startswith(after):
+            return at if final else -2
+        at = text.find(ATEM_PARAM_END, at + 1)
+    return -1
 
 
 PARAM_END = "</parameter>"
@@ -803,7 +857,7 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
     return "unknown", None
 
 
-def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
+def forced_call(tool_choice, tools: list[dict] | None, call_format: str = "function") -> str | None:
     """`tool_choice` -> the text that opens the call the reply must make, or None (the model decides).
     There is no grammar here: the server writes this opening itself, so the model can only go on with a call.
     "required" / Anthropic "any": any of the tools; a named function: that one.  A value it cannot honour (an
@@ -816,8 +870,12 @@ def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
     if kind == "required" and len(names) == 1:     # one tool to call: name it, the model cannot invent another
         kind, name = "named", next(iter(names))
     if kind == "required" and names:
+        if call_format == "muse":                   # to=tool: the model writes the function's name in the invoke
+            return f" to=tool<|message|>{ATEM_CALLS}\n<atem:invoke name=\""
         return CALL_START + "\n<function="
     if kind == "named" and name in names:
+        if call_format == "muse":
+            return f" to={name}<|message|>{ATEM_CALLS}\n<atem:invoke name=\"{html.escape(name, quote=True)}\">\n"
         return CALL_START + f"\n<function={name}>\n"
     print(f"[strata] tool_choice {json.dumps(tool_choice)[:200]} is not supported here (or names no tool of the "
           "request): the model decides, as with \"auto\"", flush=True)
@@ -1206,10 +1264,12 @@ class OutputParser:
         # (an empty one, after a tool's answer): it is read either way
         self.opening = bool(self.think_open) and not opened
         self.state = "reasoning" if thinking and (opened or not self.think_open) else "content"
-        # Muse-Glimmer's own message headers (see MUSE_MSG): "head" reads one, then "reasoning" or "content" runs
-        # to its <|eom|>
+        # Muse-Glimmer's own message headers (see MUSE_MSG): "head" reads one, then "reasoning", "content" or "tool"
+        # (a message addressed to a tool) runs to its <|eom|>
         self.muse = call_format == "muse"
         self.muse_state = "head"
+        self.muse_to = None
+        self.muse_tool_buf: list[str] = []
         self.buf = ""
         # newlines the answer starts with are dropped: LFM2 writes one after the </think> its prompt ends on
         self.lead = self.state == "content"
@@ -1513,10 +1573,99 @@ class OutputParser:
                 start = text.find(tag[0], start + 1)
         return best
 
+    def _muse_invoke_calls(self, text: str) -> list[tuple[int, int, ToolCall]]:
+        """Complete `<atem:invoke name="...">...</atem:invoke>` blocks of a Muse tool message ->
+        [(start, end, call)].  The tokenizer's response_template matches the invoke by regex (repeats=true), so the
+        `<atem:function_calls>` wrapper around it is optional; a parameter's value is JSON-decoded (allow_non_json)
+        with its whitespace kept (strip=false), and a tool schema's string type keeps the text verbatim."""
+        found: list[tuple[int, int, ToolCall]] = []
+        pos = 0
+        while True:
+            i = text.find(ATEM_INVOKE, pos)
+            if i < 0:
+                break
+            after_tag = i + len(ATEM_INVOKE)
+            if after_tag < len(text) and text[after_tag] not in " \t\r\n>":
+                pos = after_tag
+                continue
+            gt = text.find(">", i)
+            if gt < 0:
+                break
+            name = _atem_attr(text[i:gt + 1])
+            name = name.strip() if name else name
+            pos = gt + 1
+            args: dict = {}
+            complete = False
+            while pos < len(text):
+                nxt = text.find(ATEM_PARAM, pos)
+                p_ok = False
+                if nxt >= 0:
+                    after_p = nxt + len(ATEM_PARAM)
+                    p_ok = after_p >= len(text) or text[after_p] in " \t\r\n>"
+                close = text.find(ATEM_INVOKE_END, pos)
+                if close >= 0 and (not p_ok or close < nxt):
+                    pos = close + len(ATEM_INVOKE_END)
+                    complete = True
+                    break
+                if not p_ok:
+                    break
+                pgt = text.find(">", nxt)
+                if pgt < 0:
+                    break
+                pname = _atem_attr(text[nxt:pgt + 1])
+                if pname is None:
+                    pos = pgt + 1
+                    continue
+                rest = text[pgt + 1:]
+                pe = atem_param_end(rest, final=True)
+                if pe < 0:                           # malformed nesting: the first closing tag is all there is
+                    pe = rest.find(ATEM_PARAM_END)
+                    if pe < 0:
+                        break
+                raw = rest[:pe]
+                declared = None
+                schema = self.schemas.get(name) if name else None
+                if schema is not None:
+                    props = (schema.get("parameters") or {}).get("properties") or {}
+                    prop = props.get(pname)
+                    declared = prop.get("type") if isinstance(prop, dict) else None
+                args[pname] = param_value(raw, declared)
+                pos = pgt + 1 + pe + len(ATEM_PARAM_END)
+            if complete and name:
+                found.append((i, pos, ToolCall(name=name, arguments=args)))
+        return found
+
+    def _muse_tool_events(self, body: str, recipient: str | None = None) -> list[Event]:
+        """A `to=<tool name>` message -> its tool calls (and any text outside the call blocks as content)."""
+        out: list[Event] = []
+        calls = self._muse_invoke_calls(body)
+        if not calls:
+            if body:
+                out.append(Event("content", self._track(body)))
+            return out
+        pos = 0
+        for start, end, call in calls:
+            text = body[pos:start].replace(ATEM_CALLS, "").replace(ATEM_CALLS_END, "")
+            if text.strip():
+                out.append(Event("content", self._track(text)))
+            if self.stream_tools:
+                start_call = ToolCall(name=call.name, arguments={})
+                call.id = start_call.id
+                out.append(Event("tool_start", call=start_call))
+                out.append(Event("tool_args", json.dumps(call.arguments, ensure_ascii=False), call=start_call))
+            out.append(Event("tool_call", call=call))
+            pos = end
+        tail = body[pos:].replace(ATEM_CALLS, "").replace(ATEM_CALLS_END, "")
+        if tail.strip():
+            out.append(Event("content", self._track(tail)))
+        return out
+
     def _muse_feed(self) -> list[Event]:
         """Muse-Glimmer's messages: a header ending in <|message|> (to=self: reasoning; to=user or to=commentary:
-        the visible text), then the text to <|eom|>.  The turn's <|eot|> is the server's stop token and never
-        reaches the parser; the reply may hold several messages (commentary, then user)."""
+        the visible text; any other recipient is a tool's call, held until its <|eom|> and parsed as atem calls),
+        then the text to <|eom|>.  The turn's <|eot|> is the server's stop token and never reaches the parser; the
+        reply may hold several messages (reasoning, commentary, tool calls in consecutive assistant messages, then
+        user)."""
         out: list[Event] = []
         while self.buf:
             if self.muse_state == "head":
@@ -1532,13 +1681,30 @@ class OutputParser:
                     return out
                 header = self.buf[:i]
                 self.buf = self.buf[i + len(MUSE_MSG):]
-                if "to=self" in header:
+                self.muse_to = _muse_recipient(header)
+                if self.muse_to == "self":
                     self.muse_state, self.state = "reasoning", "reasoning"
-                else:
+                elif self.muse_to in (None, "", "user", "commentary"):
                     self.muse_state, self.state = "content", "content"
+                else:
+                    self.muse_state, self.state = "tool", "call"
+                    self.muse_tool_buf = []
                 continue
             kind = self.muse_state
             i = self.buf.find(MUSE_MSG_END)
+            if kind == "tool":
+                if i < 0:
+                    keep = self._hold(self.buf, (MUSE_MSG_END,))
+                    if len(self.buf) > keep:
+                        self.muse_tool_buf.append(self.buf[:len(self.buf) - keep])
+                        self.buf = self.buf[len(self.buf) - keep:]
+                    return out                         # the call's text is held until the message ends
+                body = "".join(self.muse_tool_buf) + self.buf[:i]
+                self.muse_tool_buf = []
+                self.buf = self.buf[i + len(MUSE_MSG_END):]
+                self.muse_state = "head"
+                out += self._muse_tool_events(body, self.muse_to)
+                continue
             if i < 0:
                 keep = self._hold(self.buf, (MUSE_MSG_END,))
                 if len(self.buf) > keep:
@@ -1822,7 +1988,12 @@ class OutputParser:
         a turn cut by max tokens (or cancelled, or failed) keeps them as reasoning text (#1058)."""
         out = []
         if self.muse:
-            if self.buf:
+            if self.muse_state == "tool":       # the turn's <|eot|> stopped the stream inside the call's message
+                body = "".join(self.muse_tool_buf) + self.buf
+                self.muse_tool_buf, self.buf = [], ""
+                out += self._muse_tool_events(body, self.muse_to)
+                self.muse_state, self.muse_to = "head", None
+            elif self.buf:
                 kind = self.muse_state if self.muse_state != "head" else \
                     ("reasoning" if self.state == "reasoning" else "content")
                 out.append(Event(kind, self._track(self.buf)))

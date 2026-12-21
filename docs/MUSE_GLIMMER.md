@@ -88,6 +88,27 @@ The server reads the model's own reply format: the prompt ends on `<|start|>assi
 (the server's stop token).  The thinking budget's wrap-up closes the `to=self` message with
 `<|eom|><|start|>assistant to=user<|message|>`.
 
+### Tool calls
+
+The model's own chat template (`chat_template.jinja` in the tokenizer directory, written from the GGUF's
+`tokenizer.chat_template` by `tools/strata_tokenizer.py`) renders the tools, their results and the atem call
+history.  A tool call is a message addressed to the tool: `to=<function name><|message|>` followed by an
+`<atem:function_calls>` block of one `<atem:invoke name="...">` with `<atem:parameter name="...">value</atem:parameter>`
+children per call, ended by `<|eom|>` (or `<|eot|>` when it ends the turn).  Several calls are consecutive assistant
+messages, one call each.  The server parses them into the API's `tool_calls` / `tool_use` (streaming `tool_start` and
+argument deltas included), runs MCP tools, and feeds the `<tool result>` history back through the template.
+Parameter values follow the model's `tokenizer_config.json` response_template: JSON when they parse (numbers,
+booleans, objects, arrays), otherwise the text as written, with spaces and newlines kept (`strip: false`); a
+parameter declared `string` by the tool schema is always kept as its exact text.  `tool_choice` naming a tool opens
+`to=<name><|message|><atem:function_calls>` with its invoke for Muse (skipping thinking); `required` with several tools
+opens `to=tool` and the invoke's name.
+
+If a tokenizer directory made before the template extraction lacks `chat_template.jinja`, re-run
+`python tools/strata_tokenizer.py --gguf Muse-Glimmer-1.5-30B-heretic-v2.Q3_K_M.gguf --out muse-tokenizer` (the
+template is embedded in the GGUF, it does not need a separate download).  The official model card is
+<https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B> and the same template is in
+<https://github.com/meta-models/muse-inference/blob/main/tokenizers/glimmer_1_5/chat_template.jinja>.
+
 ## Limits
 
 - Text only: the `mmproj` vision encoder is not read.
@@ -96,4 +117,3 @@ The server reads the model's own reply format: the prompt ends on `<|start|>assi
 - `--kv q8_0` is not wired for this architecture (fp16 caches only).
 - The dense weights cannot be split with the CPU: a file whose arena does not fit VRAM is refused at load with
   "no VRAM for the dense weights".
-- Tool calls (`<atem:function_calls>`) are not parsed yet: they come out as text.
