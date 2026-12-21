@@ -132,6 +132,25 @@ only at short-to-medium contexts; without it, `--window 1` turns guessing off.  
 resets the drafter's rings (they are not part of the saved state); its next guesses fill from the new context, and
 correctness is unchanged.  The drafter needs one card and no `--batch`.
 
+### Benchmark sweep
+
+`bench/muse_bench.py` runs the same prompts through several settings, restarting the server for each one (the
+engine reads its flags and env at load).  Stop the normal server first: the benchmark starts its own on port 1531
+and needs the card's VRAM.  It builds 4K and 12K-token prompts from the repo docs with the model's tokenizer, sends
+greedy 256-token chats with a fresh nonce per request, records server timings and writes JSONL plus a markdown
+summary:
+
+```
+.venv/bin/python bench/muse_bench.py run --config muse.json --out bench/results/muse-sweep --rounds 2
+.venv/bin/python bench/muse_bench.py summary --out bench/results/muse-sweep
+```
+
+By default it compares `base` (the config as written), `no_draft` (pure decode), `il_off` (`STRATA_MMVQ_IL=0`),
+`flash_q8` (`STRATA_POLY_FLASH128_Q8=1`), `w8` (`STRATA_POLY_DFLASH_WINDOW=8`), `w8_wide` (window 8 plus
+`STRATA_MMVQ_IL_WIDE=1`) and `lookup0` (`--lookup 0`).  `--list-configs` also shows optional `pb1024`, `pb256`,
+`nographs` and `kv_fp16_32k`; select any subset with `--configs`.  `--cells 4k=4000,12k=12000`, `--temps 0,0.8`,
+`--max-tokens` and `--reps` are knobs of the harness, not the engine.
+
 ## Limits
 
 - Text only: the `mmproj` vision encoder is not read.
