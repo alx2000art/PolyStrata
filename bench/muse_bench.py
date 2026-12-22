@@ -262,7 +262,8 @@ def chat(base_url, key, model, text, max_tokens, temp):
         "draft_accepted": tm.get("draft_n_accepted"),
         "finish": ((r.get("choices") or [{}])[0]).get("finish_reason"),
         "text_len": len(msg.get("content") or ""),
-        "text_head": (msg.get("content") or "")[:160],
+        "text": msg.get("content") or "",
+        "reasoning_len": len(msg.get("reasoning_content") or ""),
     }
     return out
 
