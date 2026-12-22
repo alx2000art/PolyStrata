@@ -151,6 +151,20 @@ supported; the draft layers of DFlash-2 are not projected (the target verifies e
 part of the recorded layer graphs.  A vector fitted on a different quant (the `alesha-pro` vector was fitted on
 INT4 Q4_K) can be tried on another GGUF, but check refusals and quality.
 
+### LoRA adapters
+
+`--lora /path/Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf` applies a llama.cpp LoRA adapter (`general.type = adapter`,
+`adapter.type = lora`, F32 rank-1 `lora_a`/`lora_b` tensors) to the Muse-Glimmer matrices `attn_output` and `ffn_down`
+of every layer and to `token_embd`; other targets are refused.  `--lora-scaled FILE:SCALE` multiplies the adapter by
+SCALE (the adapter's `adapter.lora_alpha` is honoured; scalar rank-1 scale = SCALE * alpha); `STRATA_POLY_LORA=0`
+ignores the flag for an A/B.  The low-rank delta is added to the linear's output in `lin()` (both decode and prompt
+paths, including recorded graphs) and to the token embedding lookup; it costs about 9 MiB of VRAM and one small
+kernel per target.  AtomicChat's refusal LoRA is for a standard GGUF (such as ISTA's `IQ3_S`): do not combine it with
+the AtomicChat Uncensored files, which already have the same edit baked in at strength 1.1.  The DFlash-2 draft
+layers are not adapted (the target verifies every draft), and image rows are injected directly (no token-table
+LoRA).  The rank-1 path assumes the adapter's rank-1 tensor layout; other ranks or unsupported target names are
+refused at load with a message.
+
 ### Vision
 
 The model's chat template writes `<|patch|>` for a picture; as Meta's `MuseGlimmerProcessor` does, the server turns

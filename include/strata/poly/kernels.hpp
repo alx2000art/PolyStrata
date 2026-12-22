@@ -140,6 +140,10 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
 /// acc = x * a, or acc += x * a when `add`.
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
+/// A rank-1 LoRA delta on a linear's output: y[t][o] += scale * b[o] * sum_i a[i] * x[t][i] for t < n, with
+/// x n rows of n_in values, y n rows of n_out, and a/b vectors of n_in/n_out values (all F32 on the card).
+void lora_rank1_apply(const float* x, const float* a, const float* b, float* y, int n, int n_in, int n_out,
+                      float scale, void* stream);
 /// y = x for two runs of 4-byte words, n0 and n1 of them, in one launch.  Pinned host memory is the card's to read
 /// and write too, and a kernel's copy to or from it has none of the wait that a copy engine's has on Windows,
 /// some 25 microseconds between it and the launches beside it.

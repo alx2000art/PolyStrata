@@ -1428,7 +1428,12 @@ void usage() {
                  "  --cvec-mode project|add   project: h -= s (h.v) v; add: h += d (default project)\n"
                  "  --cvec-dir per-layer|single:L   directions per layer, or one layer's for every steered layer\n"
                  "  --control-vector-layer-range A B   first and last steered layer, inclusive (default 1..last)\n"
+                 "  --lora FILE            a llama.cpp LoRA adapter GGUF (Muse-Glimmer rank-1 F32; attn_output,\n"
+                 "                         ffn_down, token_embd; scale 1; do not combine with a model that has the\n"
+                 "                         edit already baked in)\n"
+                 "  --lora-scaled FILE:SCALE   the same, with the adapter scale multiplied by SCALE\n"
                  "environment: STRATA_POLY_CVEC=0  ignore the control vector flags (an A/B)\n"
+                 "environment: STRATA_POLY_LORA=0  ignore the LoRA adapter flags (an A/B)\n"
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
@@ -1558,6 +1563,18 @@ int main(int argc, char** argv) {
                 }
                 o.cvec_files.push_back({item.substr(0, colon), sc});
             }
+        }
+        else if (a == "--lora") o.lora_files.push_back({val(), 1.0f});
+        else if (a == "--lora-scaled") {
+            const std::string item = val();
+            const size_t colon = item.rfind(':');
+            char* end = nullptr;
+            const float sc = colon == std::string::npos ? 0.f : std::strtof(item.c_str() + colon + 1, &end);
+            if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
+                std::fprintf(stderr, "strata-poly: --lora-scaled: expected FILE:SCALE, got '%s'\n", item.c_str());
+                return 2;
+            }
+            o.lora_files.push_back({item.substr(0, colon), sc});
         }
         else if (a == "--control-vector-layer-range") {
             o.cvec_first = std::atoi(val());

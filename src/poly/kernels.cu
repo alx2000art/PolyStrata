@@ -2760,6 +2760,27 @@ void axpy(const float* x, float a, float* acc, int n, bool add, void* stream) {
     axpy_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(x, a, acc, n, add);
 }
 
+__global__ void lora_rank1_kernel(const float* __restrict__ x, const float* __restrict__ a,
+                                  const float* __restrict__ b, float* __restrict__ y, int n_in, int n_out,
+                                  float scale) {
+    __shared__ float part[32];
+    const int t = int(blockIdx.x);
+    const float* xt = x + size_t(t) * n_in;
+    float s = 0.0f;
+    for (int i = int(threadIdx.x); i < n_in; i += int(blockDim.x)) s += a[i] * xt[i];
+    s = block_sum(s, part) * scale;
+    float* yt = y + size_t(t) * n_out;
+    for (int o = int(threadIdx.x); o < n_out; o += int(blockDim.x)) yt[o] += s * b[o];
+}
+
+void lora_rank1_apply(const float* x, const float* a, const float* b, float* y, int n, int n_in, int n_out,
+                      float scale, void* stream) {
+    if (n <= 0 || n_in <= 0 || n_out <= 0) return;
+    lora_rank1_kernel<<<dim3(unsigned(n)), 256, 0, cs(stream)>>>(x, a, b, y, n_in, n_out, scale);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("lora: ") + cudaGetErrorString(e));
+}
+
 void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, void* stream) {
     copy2_kernel<<<grid(n0 + n1, 256), 256, 0, cs(stream)>>>((const uint32_t*) x0, (uint32_t*) y0, n0,
                                                              (const uint32_t*) x1, (uint32_t*) y1, n1);

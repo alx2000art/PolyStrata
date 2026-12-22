@@ -168,6 +168,10 @@ struct Options {
     int cvec_mode = 0;            ///< 0 = project (h -= s (h.v) v), 1 = add (h += d)
     int cvec_first = 1, cvec_last = -1;   ///< steered layers, inclusive; last < 1 or >= n_layer: the last layer
     int cvec_single = -1;         ///< --cvec-dir single:L: one direction for every steered layer; -1 = per-layer
+    /// A llama.cpp rank-1 F32 LoRA adapter (`--lora`): one file, applied to the Muse-Glimmer `attn_output` and
+    /// `ffn_down` matrices and the token embedding.
+    struct LoraFile { std::string path; float scale; };
+    std::vector<LoraFile> lora_files;
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -181,6 +185,7 @@ struct Dev {
     void* p = nullptr;
     uint32_t type = 0;
     int n_in = 0, n_out = 0;
+    int lora = -1;   ///< index in Engine::lora_ (a rank-1 LoRA delta added to this matrix's output), or -1
 };
 
 /// What a layer has in every architecture.  Its attention's weights, and a dense FFN's, are the architecture's.
@@ -449,6 +454,10 @@ protected:
     virtual void load_geometry() = 0;
     /// Load Options::cvec_files into the kernels' control-vector tables (after load_geometry(); Muse-Glimmer only).
     void load_cvec();
+    /// Load Options::lora_files (after load_geometry(); Muse-Glimmer only).  The parsed vectors stay on the card
+    /// and attach_lora() marks the target matrices; lin() and embed() add the low-rank deltas.
+    void load_lora();
+    void attach_lora(Dev& w, int il, const char* name);
     /// A layer's weights, to VRAM (upload()) or as places in the mapped file (load_moe()).  load() runs the layers
     /// through twice: begin_pass() is called before each.
     virtual void load_layer(int il) = 0;
@@ -605,6 +614,8 @@ protected:
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
+    void lin_base(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x);
+    void apply_lora(const Dev& w, const float* x, float* y, int n);
     void fill_expert_cache();
     void plan_context();
     void start_swaps();
@@ -809,6 +820,17 @@ protected:
     /// per layer mxfp4_to_q5_0() decided on: its down experts converted, in RAM, or null when they stay MXFP4
     std::map<int, std::unique_ptr<uint8_t[]>> converted_;
     Dev out_norm_, output_;
+    struct LoraTarget {
+        int n_in = 0, n_out = 0;
+        float scale = 1.f;
+        const float* a = nullptr;   ///< n_in floats, on the card
+        const float* b = nullptr;   ///< n_out floats, on the card
+    };
+    std::vector<LoraTarget> lora_;
+    std::map<std::string, int> lora_ids_;   ///< base tensor name -> LoraTarget index
+    std::vector<float> lora_tok_a_, lora_tok_b_;   ///< token_embd LoRA (host, indexed by token / embd)
+    float lora_tok_scale_ = 0.f;
+    bool lora_tok_ = false;
     bool draft_ = false;
     bool block_layer_ = false;    ///< what guesses ahead is a block after the model's layers (layers_' last)
     Dev d_proj_, d_enorm_, d_hnorm_, d_head_;   ///< the draft block's input projection and norms, and its output norm

@@ -98,6 +98,7 @@ void MuseGlimmer::load_layer(int il) {
     B.wk = mat("attn_k.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
     B.wv = mat("attn_v.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
     B.wo = mat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
+    attach_lora(B.wo, il, "attn_output.weight");
     B.q_norm = f32("attn_q_norm.weight", head_dim_);
     B.k_norm = f32("attn_k_norm.weight", head_dim_);
     B.gate = mat("attn_gate.weight", n_embd_, (int64_t) n_head_ * head_dim_);
@@ -107,6 +108,7 @@ void MuseGlimmer::load_layer(int il) {
     B.ffn_gate = mat("ffn_gate.weight", n_embd_, n_ff_);
     B.ffn_up = mat("ffn_up.weight", n_embd_, n_ff_);
     B.ffn_down = mat("ffn_down.weight", n_ff_, n_embd_);
+    attach_lora(B.ffn_down, il, "ffn_down.weight");
     B.post_ffn = f32("post_ffw_norm.weight", n_embd_);
 }
 
@@ -482,9 +484,11 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     lin(B.ffn_gate, xn_, g_, n, xq_);
     lin(B.ffn_up, xn_, u_, n, xq_);
     const bool down_mmq = mmq_ && n >= mmq_rows_ && Mmq::fits((int) B.ffn_down.type, B.ffn_down.n_out, B.ffn_down.n_in);
-    if (n < kStageRows && !down_mmq && B.ffn_down.type != kTypeF32 && B.ffn_down.type != kTypeBF16) {
+    if (n < kStageRows && !down_mmq && B.ffn_down.type != kTypeF32 && B.ffn_down.type != kTypeBF16 &&
+        B.ffn_down.lora < 0) {
         // a few tokens: the SwiGLU and its Q8_1 in one launch a chunk of at most 8 rows (native_mmvq's columns),
         // feeding the down projection directly (q8_ is sized for the widest input the model's lin() gets)
+        // (a LoRA on ffn_down needs the float h_ too, so it uses the unfused path below)
         const size_t token = kernels::native_q8_1_bytes(n_ff_);
         for (int at = 0; at < n; at += 8)
             kernels::native_swiglu_quantize_q8_1(g_ + (size_t) at * n_ff_, u_ + (size_t) at * n_ff_,

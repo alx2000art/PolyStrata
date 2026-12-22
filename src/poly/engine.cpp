@@ -2348,6 +2348,156 @@ void Engine::load_cvec() {
                  opt_.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
 }
 
+void Engine::load_lora() {
+    if (opt_.lora_files.empty()) return;
+    if (const char* v = std::getenv("STRATA_POLY_LORA"); v && v[0] == '0') return;
+    if (!dynamic_cast<MuseGlimmer*>(this))
+        throw std::runtime_error("LoRA adapters are supported for muse-glimmer models only");
+    if (opt_.lora_files.size() != 1)
+        throw std::runtime_error("one LoRA adapter is supported (--lora)");
+    const auto& lf = opt_.lora_files[0];
+    struct Pending {
+        std::string key;
+        int n_in = 0, n_out = 0;
+        float scale = 1.f;
+        std::vector<float> a, b;
+    };
+    std::vector<Pending> pending;
+    try {
+        Shards f(lf.path);
+        const MetaValue* gt = f.get("general.type");
+        if (!gt || gt->type != MetaType::STRING || gt->s != "adapter")
+            throw std::runtime_error("general.type is not 'adapter'");
+        const MetaValue* at = f.get("adapter.type");
+        if (!at || at->type != MetaType::STRING || at->s != "lora")
+            throw std::runtime_error("adapter.type is not 'lora'");
+        const MetaValue* arch = f.get("general.architecture");
+        if (!arch || arch->type != MetaType::STRING || arch->s != "muse-glimmer")
+            throw std::runtime_error("the adapter is not for muse-glimmer");
+        float alpha = 1.f;
+        if (const MetaValue* a = f.get("adapter.lora_alpha")) {
+            if (!a->is_num()) throw std::runtime_error("adapter.lora_alpha is not a number");
+            alpha = (float) a->num();
+        }
+        const float scale = lf.scale * (alpha > 0.f ? alpha : 1.f);
+        std::map<std::string, std::pair<const TensorInfo*, const TensorInfo*>> ab;
+        f.each([&](const TensorInfo& t) {
+            const bool is_a = t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".lora_a") == 0;
+            const bool is_b = t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".lora_b") == 0;
+            if (!is_a && !is_b)
+                throw std::runtime_error("unexpected tensor '" + t.name + "' in the adapter");
+            const std::string base = t.name.substr(0, t.name.size() - 7);
+            auto& p = ab[base];
+            if (is_a) {
+                if (p.first) throw std::runtime_error("duplicate lora_a for '" + base + "'");
+                p.first = &t;
+            } else {
+                if (p.second) throw std::runtime_error("duplicate lora_b for '" + base + "'");
+                p.second = &t;
+            }
+        });
+        for (const auto& kv : ab) {
+            const std::string& base = kv.first;
+            const TensorInfo* ta = kv.second.first;
+            const TensorInfo* tb = kv.second.second;
+            if (!ta || !tb)
+                throw std::runtime_error("tensor pair '" + base + "' is missing lora_a or lora_b");
+            if (ta->type != kTypeF32 || tb->type != kTypeF32)
+                throw std::runtime_error("tensor '" + base + "': LoRA weights must be F32");
+            const TensorInfo* bt = gg_->find(base);
+            if (!bt || bt->shape.size() != 2)
+                throw std::runtime_error("LoRA tensor '" + base + "' has no 2-D base matrix in the model");
+            if (base == "token_embd.weight") {
+                if (ta->shape.size() != 2 || tb->shape.size() != 2 || ta->shape[0] != 1 || tb->shape[0] != 1 ||
+                    ta->shape[1] != bt->shape[1] || tb->shape[1] != bt->shape[0])
+                    throw std::runtime_error("token_embd LoRA shapes are " + shape_of(*ta) + " / " + shape_of(*tb) +
+                                             ", expected [1, " + std::to_string(bt->shape[1]) + "] / [1, " +
+                                             std::to_string(bt->shape[0]) + "]");
+                const size_t na = (size_t) ta->elements(), nb = (size_t) tb->elements();
+                if (f.payload(*ta) != na * sizeof(float) || f.payload(*tb) != nb * sizeof(float))
+                    throw std::runtime_error("token_embd LoRA payload is short");
+                lora_tok_a_.assign(na, 0.f);
+                lora_tok_b_.assign(nb, 0.f);
+                std::memcpy(lora_tok_a_.data(), f.data(*ta), na * sizeof(float));
+                std::memcpy(lora_tok_b_.data(), f.data(*tb), nb * sizeof(float));
+                lora_tok_scale_ = scale;
+                lora_tok_ = true;
+                continue;
+            }
+            int il = -1;
+            char rest[64] = {};
+            if (std::sscanf(base.c_str(), "blk.%d.%63s", &il, rest) != 2 || il < 0 || il >= n_layer_ ||
+                (std::strcmp(rest, "attn_output.weight") != 0 && std::strcmp(rest, "ffn_down.weight") != 0))
+                throw std::runtime_error("unsupported LoRA target '" + base + "' (only attn_output, ffn_down and "
+                                         "token_embd are supported)");
+            if (ta->shape.size() != 2 || tb->shape.size() != 2 || ta->shape[0] != bt->shape[0] ||
+                ta->shape[1] != 1 || tb->shape[0] != 1 || tb->shape[1] != bt->shape[1])
+                throw std::runtime_error("LoRA shapes for '" + base + "' are " + shape_of(*ta) + " / " +
+                                         shape_of(*tb) + ", expected rank-1 pair for " + shape_of(*bt));
+            const size_t na = (size_t) ta->elements(), nb = (size_t) tb->elements();
+            if (f.payload(*ta) != na * sizeof(float) || f.payload(*tb) != nb * sizeof(float))
+                throw std::runtime_error("LoRA payload for '" + base + "' is short");
+            Pending p;
+            p.key = base;
+            p.n_in = (int) na;
+            p.n_out = (int) nb;
+            p.scale = scale;
+            p.a.resize(na);
+            p.b.resize(nb);
+            std::memcpy(p.a.data(), f.data(*ta), na * sizeof(float));
+            std::memcpy(p.b.data(), f.data(*tb), nb * sizeof(float));
+            pending.push_back(std::move(p));
+        }
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string("LoRA: ") + e.what());
+    }
+    if (pending.empty() && !lora_tok_)
+        throw std::runtime_error("LoRA: no supported tensors in " + lf.path);
+    size_t total = 0;
+    for (const Pending& p : pending) total += p.a.size() + p.b.size();
+    if (total > 0) {
+        std::vector<float> host(total);
+        size_t at = 0;
+        for (const Pending& p : pending) {
+            std::copy(p.a.begin(), p.a.end(), host.begin() + std::ptrdiff_t(at));
+            at += p.a.size();
+            std::copy(p.b.begin(), p.b.end(), host.begin() + std::ptrdiff_t(at));
+            at += p.b.size();
+        }
+        float* dev = (float*) dmalloc(total * sizeof(float), "the LoRA adapter");
+        ck(cudaMemcpy(dev, host.data(), total * sizeof(float), cudaMemcpyHostToDevice), "the LoRA adapter");
+        at = 0;
+        lora_.resize(pending.size());
+        for (size_t i = 0; i < pending.size(); ++i) {
+            LoraTarget& t = lora_[i];
+            t.n_in = pending[i].n_in;
+            t.n_out = pending[i].n_out;
+            t.scale = pending[i].scale;
+            t.a = dev + at;
+            at += (size_t) t.n_in;
+            t.b = dev + at;
+            at += (size_t) t.n_out;
+            lora_ids_[pending[i].key] = (int) i;
+        }
+    }
+    std::fprintf(stderr, "strata-poly: LoRA adapter: %zu rank-1 matrices%s, scale %.3g\n", pending.size(),
+                 lora_tok_ ? " + token_embd" : "", pending.empty() ? (lora_tok_ ? lora_tok_scale_ : 1.f) :
+                                                                      pending[0].scale);
+}
+
+void Engine::attach_lora(Dev& w, int il, const char* name) {
+    if (lora_ids_.empty()) return;
+    const std::string key = "blk." + std::to_string(il) + "." + name;
+    const auto it = lora_ids_.find(key);
+    if (it == lora_ids_.end()) return;
+    const LoraTarget& t = lora_[(size_t) it->second];
+    if (w.n_in != t.n_in || w.n_out != t.n_out)
+        throw std::runtime_error("LoRA " + key + ": matrix is [" + std::to_string(w.n_in) + ", " +
+                                 std::to_string(w.n_out) + "], the adapter has [" + std::to_string(t.n_in) + ", " +
+                                 std::to_string(t.n_out) + "]");
+    w.lora = it->second;
+}
+
 void Engine::load(const Options& o) {
     opt_ = o;
     asked_reserve_mib_ = o.vram_reserve_mib;
@@ -2383,6 +2533,7 @@ void Engine::load(const Options& o) {
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
     load_geometry();
     load_cvec();
+    load_lora();
     // DSpark/EAGLE: the tap layers.  A dflash draft file carries its own (eagle3.tap_layers - the
     // EAGLE-3 heads' low/mid/high spread); the main model's dspark_target_layer_ids serve the dspark
     // drafter.  The capture only runs when a draft file is there to consume the taps.  The draft
@@ -3221,6 +3372,11 @@ void Engine::embed(int32_t token, float* dst) const {
     const uint8_t* r = base + (size_t) id * row;
     if (tok_type_ == kTypeF32) std::memcpy(dst, r, (size_t) n_embd_ * sizeof(float));
     else ggml_get_type_traits((ggml_type) tok_type_)->to_float(r, dst, n_embd_);
+    if (lora_tok_ && token >= 0 && (size_t) token < lora_tok_a_.size()) {
+        const float s = lora_tok_scale_ * lora_tok_a_[(size_t) token];
+        const float* b = lora_tok_b_.data();
+        for (int64_t j = 0; j < n_embd_; ++j) dst[j] += s * b[j];
+    }
 }
 
 void Engine::images(const Image* im, int n) {
@@ -3296,9 +3452,20 @@ void Engine::logit_probe(int n) {
     std::fprintf(stderr, "\n");
 }
 
+void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x) {
+    lin_base(w, x, y, n, xq, rows_per_x);
+    if (w.lora >= 0) apply_lora(w, x, y, n);
+}
+
+void Engine::apply_lora(const Dev& w, const float* x, float* y, int n) {
+    if (w.lora < 0) return;
+    const LoraTarget& t = lora_[(size_t) w.lora];
+    lora_rank1_apply(x, t.a, t.b, y, n, w.n_in, w.n_out, t.scale, st_);
+}
+
 // y = w x for n tokens.  xq is x already in Q8_1, when the caller has it.  rows_per_x below n_out gives each group
 // of rows its own input (see gemv_f32); only the float types take it.
-void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x) {
+void Engine::lin_base(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x) {
     if (w.type == kTypeF32 || w.type == kTypeBF16) {
         const int per = rows_per_x ? rows_per_x : w.n_out;
         const size_t count = (size_t) w.n_in * w.n_out;
