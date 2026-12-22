@@ -25,6 +25,7 @@
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1420,6 +1421,14 @@ void usage() {
                  "                         little (default 0 = none is; setup gives Qwen3.6 6)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
+                 "  --control-vector FILE  a llama.cpp control vector GGUF (direction.<layer> F32 tensors) applied\n"
+                 "                         after each layer's FFN write (Muse-Glimmer; scale 1)\n"
+                 "  --control-vector-scaled FILE:SCALE[,FILE:SCALE...]\n"
+                 "                         the same, each file summed at its scale\n"
+                 "  --cvec-mode project|add   project: h -= s (h.v) v; add: h += d (default project)\n"
+                 "  --cvec-dir per-layer|single:L   directions per layer, or one layer's for every steered layer\n"
+                 "  --control-vector-layer-range A B   first and last steered layer, inclusive (default 1..last)\n"
+                 "environment: STRATA_POLY_CVEC=0  ignore the control vector flags (an A/B)\n"
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
@@ -1534,6 +1543,44 @@ int main(int argc, char** argv) {
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
+        else if (a == "--control-vector") o.cvec_files.push_back({val(), 1.0f});
+        else if (a == "--control-vector-scaled") {
+            std::stringstream list(val());
+            std::string item;
+            while (std::getline(list, item, ',')) {
+                const size_t colon = item.rfind(':');
+                char* end = nullptr;
+                const float sc = colon == std::string::npos ? 0.f : std::strtof(item.c_str() + colon + 1, &end);
+                if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
+                    std::fprintf(stderr, "strata-poly: --control-vector-scaled: expected FILE:SCALE, got '%s'\n",
+                                 item.c_str());
+                    return 2;
+                }
+                o.cvec_files.push_back({item.substr(0, colon), sc});
+            }
+        }
+        else if (a == "--control-vector-layer-range") {
+            o.cvec_first = std::atoi(val());
+            o.cvec_last = std::atoi(val());
+        }
+        else if (a == "--cvec-mode") {
+            const std::string m = val();
+            if (m == "project") o.cvec_mode = 0;
+            else if (m == "add") o.cvec_mode = 1;
+            else {
+                std::fprintf(stderr, "strata-poly: --cvec-mode takes project or add, got '%s'\n", m.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--cvec-dir") {
+            const std::string d = val();
+            if (d == "per-layer") o.cvec_single = -1;
+            else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
+            else {
+                std::fprintf(stderr, "strata-poly: --cvec-dir takes per-layer or single:L, got '%s'\n", d.c_str());
+                return 2;
+            }
+        }
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--batch" || a == "--slots") o.batch = std::atoi(val());
         else if (a == "--check-batch") check = std::atoi(val());

@@ -5,6 +5,7 @@
 #include "mmq.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <algorithm>
@@ -497,6 +498,8 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     rms_norm(fo_, fp(B.post_ffn), cur_, n_embd_, n, kPostNormEps, st_);
     dbg("ffn", il, cur_, n_embd_);
     axpy(cur_, 1.f, r_, all, true, st_);
+    if (strata::kernels::cvec().covers(il))
+        strata::kernels::cvec_apply(r_, il, n, (int64_t) streams() * n_embd_, nullptr, 0, nullptr, 0, false, st_);
 }
 
 void MuseGlimmer::layer_tail(Layer&, int, int) {}

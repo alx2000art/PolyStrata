@@ -40,6 +40,7 @@ static const bool g_mmvq_il_ = [] {
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include <immintrin.h>
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 
@@ -2254,6 +2255,99 @@ int Engine::trade_experts() {
     return asked_n;
 }
 
+// --control-vector / --control-vector-scaled: llama.cpp's control vector on the residual stream.  `direction.<l>`
+// tensors of F32 n_embd values from every file, times its scale, summed; project mode turns each into the unit
+// direction v = d / |d| with s = |d| (h -= s (h.v) v), add mode keeps d with s = 1 (h += d).  The core stores one
+// vector per process; a layer split's later cards replicate the same tables on their own device.  Muse-Glimmer's
+// residual is one stream and layer_head() applies it after each steered layer's FFN write.
+void Engine::load_cvec() {
+    if (opt_.cvec_files.empty()) return;
+    if (const char* v = std::getenv("STRATA_POLY_CVEC"); v && v[0] == '0') return;
+    if (!dynamic_cast<MuseGlimmer*>(this))
+        throw std::runtime_error("control vectors are supported for muse-glimmer models only");
+    const int64_t N = n_embd_;
+    const int L = n_layer_;
+    const int hc = streams();
+    if (split_ && lo_ > 0 && strata::kernels::cvec().loaded()) {
+        const auto& c = strata::kernels::cvec();
+        if (c.n_embd != N || c.hc != hc || c.mode != opt_.cvec_mode)
+            throw std::runtime_error("control vector tables differ between the model's cards");
+        std::string err;
+        if (!strata::kernels::cvec_replicate(err)) throw std::runtime_error("control vector: " + err);
+        return;
+    }
+    std::vector<float> data((size_t) L * (size_t) N, 0.0f);
+    std::vector<bool> have((size_t) L, false);
+    for (const auto& cf : opt_.cvec_files) {
+        try {
+            Shards f(cf.path);
+            const MetaValue* arch = f.get("general.architecture");
+            if (!arch || arch->type != MetaType::STRING || arch->s != "controlvector")
+                throw std::runtime_error(cf.path + ": not a control vector GGUF (general.architecture is not "
+                                                       "'controlvector')");
+            if (const MetaValue* hint = f.get("controlvector.model_hint");
+                hint && hint->type == MetaType::STRING && hint->s != "muse-glimmer")
+                std::fprintf(stderr, "strata-poly: warning: %s was made for '%s', not muse-glimmer\n", cf.path.c_str(),
+                             hint->s.c_str());
+            int found = 0;
+            f.each([&](const TensorInfo& t) {
+                if (t.name.rfind("direction.", 0) != 0) return;
+                const char* num = t.name.c_str() + 10;
+                char* end = nullptr;
+                const long l = std::strtol(num, &end, 10);
+                if (end == num || *end != '\0')
+                    throw std::runtime_error(cf.path + ": bad tensor name " + t.name);
+                if (l < 1 || l >= L) return;   // layer 0 has no direction; past the model is ignored
+                if (t.type != kTypeF32 || t.elements() != (uint64_t) N)
+                    throw std::runtime_error(cf.path + ": " + t.name + " must be " + std::to_string(N) +
+                                             " f32, it is " + shape_of(t));
+                const float* src = reinterpret_cast<const float*>(f.data(t));
+                float* dst = data.data() + (size_t) l * (size_t) N;
+                for (int64_t j = 0; j < N; ++j) dst[j] += cf.scale * src[j];
+                have[(size_t) l] = true;
+                ++found;
+            });
+            if (!found) throw std::runtime_error(cf.path + ": no direction.<layer> tensors");
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string("control vector: ") + e.what());
+        }
+    }
+    const int first = opt_.cvec_first <= 0 ? 1 : opt_.cvec_first;
+    const int last = (opt_.cvec_last <= 0 || opt_.cvec_last >= L) ? L - 1 : opt_.cvec_last;
+    const int single = opt_.cvec_single;
+    if (single >= 0 && (single >= L || !have[(size_t) single]))
+        throw std::runtime_error("control vector: --cvec-dir single:" + std::to_string(single) +
+                                 ": the vector has no direction for that layer");
+    std::vector<float> dir((size_t) L * (size_t) N, 0.0f), s((size_t) L, 0.0f);
+    int steered = 0;
+    for (int l = first; l <= last; ++l) {
+        const int src = single >= 0 ? single : l;
+        if (src < 0 || src >= L || !have[(size_t) src]) continue;
+        const float* d = data.data() + (size_t) src * (size_t) N;
+        if (opt_.cvec_mode == 0) {
+            double nrm = 0.0;
+            for (int64_t j = 0; j < N; ++j) nrm += (double) d[j] * (double) d[j];
+            nrm = std::sqrt(nrm);
+            if (nrm <= 0.0) continue;
+            s[(size_t) l] = (float) nrm;
+            float* dv = dir.data() + (size_t) l * (size_t) N;
+            for (int64_t j = 0; j < N; ++j) dv[j] = (float) (d[j] / nrm);
+        } else {
+            s[(size_t) l] = 1.0f;
+            std::copy(d, d + N, dir.begin() + (size_t) l * (size_t) N);
+        }
+        ++steered;
+    }
+    if (steered == 0)
+        throw std::runtime_error("control vector: no direction in layers " + std::to_string(first) + ".." +
+                                 std::to_string(last));
+    std::string err;
+    if (!strata::kernels::cvec_upload(dir, s, opt_.cvec_mode, first, last, N, hc, err))
+        throw std::runtime_error("control vector: " + err);
+    std::fprintf(stderr, "strata-poly: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
+                 opt_.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
+}
+
 void Engine::load(const Options& o) {
     opt_ = o;
     asked_reserve_mib_ = o.vram_reserve_mib;
@@ -2288,6 +2382,7 @@ void Engine::load(const Options& o) {
     gg_ = std::make_unique<Shards>(opt_.model);
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
     load_geometry();
+    load_cvec();
     // DSpark/EAGLE: the tap layers.  A dflash draft file carries its own (eagle3.tap_layers - the
     // EAGLE-3 heads' low/mid/high spread); the main model's dspark_target_layer_ids serve the dspark
     // drafter.  The capture only runs when a draft file is there to consume the taps.  The draft

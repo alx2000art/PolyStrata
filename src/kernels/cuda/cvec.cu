@@ -9,7 +9,7 @@ namespace strata::kernels {
 namespace {
 
 constexpr int THREADS = 256;
-constexpr int MAXK = 16;   // n_embd up to 4096, held in registers between the dot and the update
+constexpr int MAXK = 32;   // n_embd up to 8192 (Muse-Glimmer 1.5: 6656), held in registers between dot and update
 
 Cvec g_cvec;                 // the description; its device pointers are the uploading device's
 bool g_on_host = false;

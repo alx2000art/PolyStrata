@@ -161,6 +161,13 @@ struct Options {
                                   ///< empty, or one device: the current card alone
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
+    /// A llama.cpp control vector (a GGUF of `direction.<layer>` F32 tensors), applied to the residual after the
+    /// layer's FFN write (Muse-Glimmer 1.5, --control-vector-scaled).  Several files sum at their scales.
+    struct CvecFile { std::string path; float scale; };
+    std::vector<CvecFile> cvec_files;
+    int cvec_mode = 0;            ///< 0 = project (h -= s (h.v) v), 1 = add (h += d)
+    int cvec_first = 1, cvec_last = -1;   ///< steered layers, inclusive; last < 1 or >= n_layer: the last layer
+    int cvec_single = -1;         ///< --cvec-dir single:L: one direction for every steered layer; -1 = per-layer
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -440,6 +447,8 @@ protected:
     // ---- what an architecture supplies ----
     /// The model's shape from its metadata: load_shape() for what every architecture has, then its own.
     virtual void load_geometry() = 0;
+    /// Load Options::cvec_files into the kernels' control-vector tables (after load_geometry(); Muse-Glimmer only).
+    void load_cvec();
     /// A layer's weights, to VRAM (upload()) or as places in the mapped file (load_moe()).  load() runs the layers
     /// through twice: begin_pass() is called before each.
     virtual void load_layer(int il) = 0;

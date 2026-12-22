@@ -132,6 +132,24 @@ only at short-to-medium contexts; without it, `--window 1` turns guessing off.  
 resets the drafter's rings (they are not part of the saved state); its next guesses fill from the new context, and
 correctness is unchanged.  The drafter needs one card and no `--batch`.
 
+### Control vectors
+
+`strata-poly` applies llama.cpp control vectors to Muse-Glimmer's residual stream after each layer's FFN write
+(`direction.<l>` F32 tensors of 6,656 values, `general.architecture = controlvector`):
+
+```
+--control-vector-scaled /path/Muse-Glimmer-1.5-30B-refusal-direction.gguf:1.0 \
+--control-vector-layer-range 1 51 --cvec-mode project --cvec-dir per-layer
+```
+
+`--control-vector FILE` means scale 1; several comma-separated `FILE:SCALE` entries sum.  `project` (the default)
+does `h -= s (h.v) v` with `v` the unit direction and `s` its norm after scaling; `add` does `h += d`.
+`--control-vector-layer-range A B` bounds the steered layers (default 1..last), and `--cvec-dir single:L` uses one
+layer's direction for the whole range.  `STRATA_POLY_CVEC=0` ignores the flags for an A/B.  Only Muse-Glimmer is
+supported; the draft layers of DFlash-2 are not projected (the target verifies every draft), and the projection is
+part of the recorded layer graphs.  A vector fitted on a different quant (the `alesha-pro` vector was fitted on
+INT4 Q4_K) can be tried on another GGUF, but check refusals and quality.
+
 ### Benchmark sweep
 
 `bench_sweep_muse.sh` is the Muse counterpart of `bench_sweep_decode.sh` for DeepSeek: it drives the same
