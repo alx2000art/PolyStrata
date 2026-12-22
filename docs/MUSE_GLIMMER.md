@@ -188,3 +188,7 @@ summary:
   being measured; off by default).
 - The dense weights cannot be split with the CPU: a file whose arena does not fit VRAM is refused at load with
   "no VRAM for the dense weights".
+- Mixed i-quant GGUF files run as well (for example ISTA-DASLab's GSQ-RCO `IQ3_S`): a BF16 `token_embd` is read
+  from the mapped file by the host dequantizer, and `IQ1_S`, `IQ1_M`, `IQ2_*`, `IQ3_*`, `IQ4_*`, `Q2_0` plus the
+  K-quants have native decode kernels.  IQ1_S and Q2_0 matrices also take the MMQ prompt path; IQ1_M matrices use
+  the multi-column native path on prompt batches (llama.cpp has no IQ1_M MMQ instance).
