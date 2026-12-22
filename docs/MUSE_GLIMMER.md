@@ -160,9 +160,18 @@ rows at those positions (ordinary sequential positions; Muse has no M-RoPE).  Th
 [`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/blob/main/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf)
 (2.06 GB, 1.91 GiB; the BF16 one is 3.85 GB and the encoder is independent of the text quant):
 
+The mmproj's `clip.vision.projector_type` is `muse-glimmer-1.5`; the engine's llama.cpp pin only knows the earlier
+`muse-glimmer` projector, so build `strata-vision` from a llama.cpp checkout with `PROJECTOR_TYPE_MUSE_GLIMMER_1_5`
+(commit `d01252fb5e5a`, 2026-12-19, or newer), apart from the engine's checkout:
+
 ```
+cd third_party
+wget https://github.com/ggml-org/llama.cpp/archive/d01252fb5e5a67f1536cf58ee79f45c1c01a7a66.zip
+unzip -q d01252fb5e5a67f1536cf58ee79f45c1c01a7a66.zip
+mv llama.cpp-d01252fb5e5a67f1536cf58ee79f45c1c01a7a66 llama.cpp-d01252f
+cd ..
 cmake -S tools/vision -B build-vision-poly -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DLLAMA_DIR=$PWD/build-poly/_deps/strata_llamacpp-src -DSTRATA_VISION_CUDA=OFF
+      -DLLAMA_DIR=$PWD/third_party/llama.cpp-d01252f -DSTRATA_VISION_CUDA=OFF
 cmake --build build-vision-poly --target strata-vision -j$(nproc)
 ```
 
