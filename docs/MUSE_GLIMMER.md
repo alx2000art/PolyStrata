@@ -24,7 +24,8 @@ It is new here, and it has not been run on a card yet: the code is checked again
   fourth layer attends every token so far.  Context up to 1,048,576 positions.
 - **Output**: vocabulary 202,048; the logits are multiplied by `logit_scale` (0.1961) and capped by tanh
   (`final_logit_softcapping` 20).
-- The base model also has a vision encoder (ViT-G/14); the engine reads text only and ignores the `mmproj` file.
+- The base model also has a vision encoder (ViT-G/14, 50 layers); `strata-poly` reads pictures through
+  `strata-vision` (llama.cpp's `mtmd` library) and the model's `mmproj` file.  See [Vision](#vision).
 
 ## Which file fits a 16 GB card
 
@@ -150,6 +151,39 @@ supported; the draft layers of DFlash-2 are not projected (the target verifies e
 part of the recorded layer graphs.  A vector fitted on a different quant (the `alesha-pro` vector was fitted on
 INT4 Q4_K) can be tried on another GGUF, but check refusals and quality.
 
+### Vision
+
+The model's chat template writes `<|patch|>` for a picture; as Meta's `MuseGlimmerProcessor` does, the server turns
+it into `<|image_start|>`, one `<|patch|>` per image row, and `<|image_end|>`, and the engine puts the encoder's
+rows at those positions (ordinary sequential positions; Muse has no M-RoPE).  The picture encoder is the official
+`mmproj` GGUF, for example
+[`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/blob/main/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf)
+(2.06 GB, 1.91 GiB; the BF16 one is 3.85 GB and the encoder is independent of the text quant):
+
+```
+cmake -S tools/vision -B build-vision-poly -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DLLAMA_DIR=$PWD/build-poly/_deps/strata_llamacpp-src -DSTRATA_VISION_CUDA=OFF
+cmake --build build-vision-poly --target strata-vision -j$(nproc)
+```
+
+Point `muse.json`'s `"vision"` section at the encoder and the text model (the encoder opens the text model
+vocab-only, so it reads the same GGUF), and keep `"gpu": false` on a 16 GB card: the Q8_0 encoder's 1.91 GiB is
+tight beside the model, DFlash-2 and a 130K q8 KV cache, while the CPU encoder uses RAM and no VRAM (`threads` is
+its CPU thread count):
+
+```json
+"vision": {
+  "exe": "build-vision-poly/bin/strata-vision",
+  "mmproj": "/models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+  "model": "/models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+  "gpu": false
+}
+```
+
+`gpu: true` (a CUDA build of `strata-vision`, `-DSTRATA_VISION_CUDA=ON`) keeps the encoder on the card and is
+faster where its VRAM fits; `"max_tokens"` limits a picture's rows (Muse's default is up to 4,096).  Images are sent
+as OpenAI `image_url` parts or Anthropic `image` blocks like any other multimodal model in this server.
+
 ### Benchmark sweep
 
 `bench_sweep_muse.sh` is the Muse counterpart of `bench_sweep_decode.sh` for DeepSeek: it drives the same
@@ -178,7 +212,8 @@ summary:
 
 ## Limits
 
-- Text only: the `mmproj` vision encoder is not read.
+- Video is not read (the template's `<|video|>` is left as text); pictures use the `mmproj` encoder described in
+  [Vision](#vision).
 - No draft block in the model file itself; the DFlash-2 file above is the drafter.  Without it, answers go a token a
   step; `--window` only helps where the n-gram lookup repeats the prompt's own text.
 - `--kv q8_0` is supported: keys and values are ggml Q8_0 (int8 codes and one fp16 scale a 32-value block); the

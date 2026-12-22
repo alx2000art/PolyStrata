@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from serve.frontend import ChatTemplate, Event, OutputParser, forced_call
-from serve.server import ByteTokenizer, Service, openai_chunks, openai_collect
+from serve.server import ByteTokenizer, MockEngine, Service, openai_chunks, openai_collect
 
 
 class Reasoning(unittest.TestCase):
@@ -181,6 +181,75 @@ class ServiceTools(unittest.TestCase):
         self.assertEqual([(c["function"]["name"], c["function"]["arguments"]) for c in msg["choices"][0]["message"]
                           ["tool_calls"]], [("now", "{}")])
         self.assertEqual(msg["choices"][0]["message"].get("reasoning_content"), "Need the time.")
+
+
+class MuseVisionTokens(ByteTokenizer):
+    SPECIALS = ["<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
+                "<|image_start|>", "<|image_end|>", "<|patch|>"]
+    pre = "llama4"
+    special_ids = {"tokenizer.ggml.bos_token_id": 256, "tokenizer.ggml.eos_token_id": 256,
+                   "tokenizer.ggml.eot_token_id": 260}
+
+
+MUSE_VISION_TEMPLATE = """
+{%- macro esc(value) -%}{{- value | string | replace('<|', '< |') -}}{%- endmacro -%}
+{%- macro render_content(content) -%}
+    {%- if content is string -%}{{- esc(content) -}}
+    {%- elif content is not none -%}
+        {%- for part in content -%}
+            {%- set part_type = part.get('type', '') -%}
+            {%- if part_type in ['image', 'input_image', 'image_url'] -%}{{- '<|patch|>' -}}
+            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}{{- esc(part.get('text', '')) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{{- bos_token -}}
+{%- for m in messages -%}<|start|>{{ m.role }}<|message|>{{- render_content(m.content) -}}<|eot|>{%- endfor -%}
+{%- if add_generation_prompt -%}<|start|>assistant{%- endif -%}
+"""
+
+
+class AnImage(unittest.TestCase):
+    """Muse's template writes <|patch|> for an image; the server adds <|image_start|>, one <|patch|> per row and
+    <|image_end|>, as MuseGlimmerProcessor does."""
+
+    class FakeVision:
+        def __init__(self, d):
+            self.dir = Path(d)
+            self.rows = self.dir / "img.sve"
+            self.rows.write_bytes(b"rows")
+
+        def encode(self, source):
+            return self.rows, 3
+
+    def prepare(self, messages):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "chat_template.jinja"
+            path.write_text(MUSE_VISION_TEMPLATE, encoding="utf-8")
+            tok = MuseVisionTokens()
+            svc = Service(MockEngine(tok, "ok", max_context=8192), tok, ChatTemplate(path),
+                          vision=self.FakeVision(d), model_name="muse")
+            ids, _, _ = svc.prepare(messages, None, {})
+            return tok, svc, ids
+
+    def test_a_picture_is_wrapped_as_the_processor_writes_it(self):
+        tok, svc, ids = self.prepare([{"role": "user", "content": [
+            {"type": "image", "source": "x.png"}, {"type": "text", "text": "What is this?"}]}])
+        start, end, pad = (tok.encode(s, parse_special=True)[0]
+                           for s in ("<|image_start|>", "<|image_end|>", "<|patch|>"))
+        at = ids.index(start)
+        self.assertEqual(ids[at:at + 5], [start, pad, pad, pad, end])
+        self.assertEqual((ids.count(pad), svc.embeddings.pad), (3, pad))
+        self.assertIn("<|image_start|><|patch|><|patch|><|patch|><|image_end|>What is this?", tok.decode(ids))
+
+    def test_text_that_spells_the_marker_stays_text(self):
+        text = "the template writes <|patch|> per picture"
+        tok, svc, ids = self.prepare([{"role": "user", "content": [
+            {"type": "text", "text": text}, {"type": "image", "source": "x.png"}]}])
+        pad = tok.encode("<|patch|>", parse_special=True)[0]
+        self.assertEqual(ids.count(pad), 3)
+        self.assertIn(text, tok.decode(ids))
 
 
 if __name__ == "__main__":

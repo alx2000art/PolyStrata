@@ -3369,8 +3369,18 @@ class Service:
         # the template leaves that to the program
         # A template that writes the marker alone (MiniCPM-V 4.7's, like Gemma 4's) has no token before it to tell
         # an image's marker from the same text in a message: the first ones are the images (prepare()).
-        self.image_marks = ("<|image|>", None, ("<|image>", "<image|>")) if self.call_format == "gemma" else \
-            (IMAGE_PAD, VISION_START if VISION_START in getattr(self.template, "source", VISION_START) else None, None)
+        # Muse-Glimmer's template writes <|patch|>; MuseGlimmerProcessor turns it into <|image_start|>, one
+        # <|patch|> per row, <|image_end|>, and the engine replaces the <|patch|> runs with the rows.
+        if self.call_format == "gemma":
+            self.image_marks = ("<|image|>", None, ("<|image>", "<image|>"))
+        elif self.call_format == "muse":
+            self.image_marks = ("<|patch|>", None, ("<|image_start|>", "<|image_end|>"))
+        else:
+            self.image_marks = (
+                IMAGE_PAD,
+                VISION_START if VISION_START in getattr(self.template, "source", VISION_START) else None,
+                None,
+            )
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
