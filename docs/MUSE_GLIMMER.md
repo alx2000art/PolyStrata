@@ -134,22 +134,29 @@ correctness is unchanged.  The drafter needs one card and no `--batch`.
 
 ### Benchmark sweep
 
-`bench/muse_bench.py` runs the same prompts through several settings, restarting the server for each one (the
-engine reads its flags and env at load).  Stop the normal server first: the benchmark starts its own on port 1531
-and needs the card's VRAM.  It builds 4K and 12K-token prompts from the repo docs with the model's tokenizer, sends
-greedy 256-token chats with a fresh nonce per request, records server timings and writes JSONL plus a markdown
+`bench_sweep_muse.sh` is the Muse counterpart of `bench_sweep_decode.sh` for DeepSeek: it drives the same
+`ab_patches.py capture` suites, backs up and restores `muse.json`, restarts the server per variant, compares each
+knob against the production Muse baseline (`00-prod`, repeated as `01-prod-b`, drift controls `15`/`99`) and writes
+`OUT_DIR/summary.md`.  `KNOBS_PRESET=decode` (default, `SUITE=decode`) sweeps the DFlash window, IL switches, lookup,
+draft off and prompt-batch; `KNOBS_PRESET=prefill` (`SUITE=long` by default) sweeps `STRATA_POLY_FLASH128_Q8`, prompt
+batch, graphs, fp16 KV at 32K and window 8 with wide IL.  Run one preset or both overnight with `night_muse.sh`:
+
+```
+chmod +x bench_sweep_muse.sh night_muse.sh
+./night_muse.sh          # decode -> bench_sweep_muse, prefill -> bench_sweep_muse_prefill
+# or one at a time:
+KNOBS_PRESET=prefill SUITE=long ./bench_sweep_muse.sh
+```
+
+`ONLY=подстрока` selects variants (for example `ONLY=30-only-dflash-w8`), `FORCE=1` redoes captures,
+`OUT_DIR`, `CONFIG`, `REPEAT`, `THINKING` and `API_KEY` override the defaults; `WARM_PASSES=0` avoids a full warmup
+capture per sweep.  `bench/muse_bench.py` remains a lighter HTTP sweep with its own 4K/12K prompts and a compact
 summary:
 
 ```
 .venv/bin/python bench/muse_bench.py run --config muse.json --out bench/results/muse-sweep --rounds 2
 .venv/bin/python bench/muse_bench.py summary --out bench/results/muse-sweep
 ```
-
-By default it compares `base` (the config as written), `no_draft` (pure decode), `il_off` (`STRATA_MMVQ_IL=0`),
-`flash_q8` (`STRATA_POLY_FLASH128_Q8=1`), `w8` (`STRATA_POLY_DFLASH_WINDOW=8`), `w8_wide` (window 8 plus
-`STRATA_MMVQ_IL_WIDE=1`) and `lookup0` (`--lookup 0`).  `--list-configs` also shows optional `pb1024`, `pb256`,
-`nographs` and `kv_fp16_32k`; select any subset with `--configs`.  `--cells 4k=4000,12k=12000`, `--temps 0,0.8`,
-`--max-tokens` and `--reps` are knobs of the harness, not the engine.
 
 ## Limits
 
