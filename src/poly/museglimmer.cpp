@@ -415,35 +415,58 @@ void MuseGlimmer::attn_rows(Block& B, int n) {
     const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
     const int rot = B.swa ? n_rot_ : 0;   // the full layers: norm only, no rotary
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
-    for (int i = 0; i < n; ++i) {
+    // A speculative batch feeds each sequence several consecutive rows through one step: norm, store and attend
+    // take the whole run at once, as a window does, instead of one row's kernels after another.
+    for (int i = 0; i < n;) {
         const Row& r = rows_of_[i];
+        int gn = 1;
+        if (!recording_) {
+            while (i + gn < n && rows_of_[i + gn].seq == r.seq && rows_of_[i + gn].pos == r.pos + gn) ++gn;
+        }
         const long long* ai = at_ + 2 * i;
+        const long long* aip = recording_ ? ai : nullptr;
         head_norm_rope_pairs(qraw_ + i * hq, head_dim_, fp(B.q_norm), q_ + i * hq, head_dim_, n_head_, rot,
-                             B.theta_scale, 0, 1, rms_eps_, st_, ai);
+                             B.theta_scale, r.pos, gn, rms_eps_, st_, aip);
         head_norm_rope_pairs(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, rot,
-                             B.theta_scale, 0, 1, rms_eps_, st_, ai);
+                             B.theta_scale, r.pos, gn, rms_eps_, st_, aip);
         Kvq8 kq{}, vq{};
         uint16_t* kc = nullptr;
         uint16_t* vc = nullptr;
         if (q8) {
             kq = { (const int8_t*) seq_buf(r.seq, B.k_codes), (const uint16_t*) seq_buf(r.seq, B.k_scales) };
             vq = { (const int8_t*) seq_buf(r.seq, B.v_codes), (const uint16_t*) seq_buf(r.seq, B.v_scales) };
-            store_q8_at(k_ + i * kv, const_cast<int8_t*>(kq.codes), const_cast<uint16_t*>(kq.scales), (int) kv, ai, 1,
-                        ring, st_);
-            store_q8_at(v_ + i * kv, const_cast<int8_t*>(vq.codes), const_cast<uint16_t*>(vq.scales), (int) kv, ai, 1,
-                        ring, st_);
+            if (recording_) {
+                store_q8_at(k_ + i * kv, const_cast<int8_t*>(kq.codes), const_cast<uint16_t*>(kq.scales), (int) kv,
+                            ai, gn, ring, st_);
+                store_q8_at(v_ + i * kv, const_cast<int8_t*>(vq.codes), const_cast<uint16_t*>(vq.scales), (int) kv,
+                            ai, gn, ring, st_);
+            } else {
+                store(k_ + i * kv, nullptr, const_cast<int8_t*>(kq.codes), const_cast<uint16_t*>(kq.scales),
+                      B, r.pos, gn);
+                store(v_ + i * kv, nullptr, const_cast<int8_t*>(vq.codes), const_cast<uint16_t*>(vq.scales),
+                      B, r.pos, gn);
+            }
         } else {
             kc = (uint16_t*) seq_buf(r.seq, B.keys);
             vc = (uint16_t*) seq_buf(r.seq, B.vals);
-            store_f16_at(k_ + i * kv, kc, (int) kv, ai, 1, ring, st_);
-            store_f16_at(v_ + i * kv, vc, (int) kv, ai, 1, ring, st_);
+            if (recording_) {
+                store_f16_at(k_ + i * kv, kc, (int) kv, ai, gn, ring, st_);
+                store_f16_at(v_ + i * kv, vc, (int) kv, ai, gn, ring, st_);
+            } else {
+                store(k_ + i * kv, kc, nullptr, nullptr, B, r.pos, gn);
+                store(v_ + i * kv, vc, nullptr, nullptr, B, r.pos, gn);
+            }
         }
-        const int64_t keep = pos_;
-        pos_ = r.pos;
-        const int sized = B.swa ? std::min(window_, opt_.max_context) : room(1);
-        pos_ = keep;
-        attend(q_ + i * hq, kc, vc, r.pos, 1, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
-               window, ring, false, ai, sized, 0, kq, vq);
+        int sized = 0;
+        if (recording_) {
+            const int64_t keep = pos_;
+            pos_ = r.pos;
+            sized = B.swa ? std::min(window_, opt_.max_context) : room(gn);
+            pos_ = keep;
+        }
+        attend(q_ + i * hq, kc, vc, r.pos, gn, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
+               window, ring, false, aip, sized, 0, kq, vq);
+        i += gn;
     }
     mul_sigmoid(att_, g_, (int) hq, n, (int) hq, false, st_);
     lin(B.wo, att_, ao_, n);

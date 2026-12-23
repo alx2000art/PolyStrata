@@ -344,6 +344,9 @@ public:
     /// the guesses can be checked, and keep(n) makes the first n tokens part of the sequence and forgets the rest.
     /// What a kept token computed is what eval() would have computed for it.
     int max_window() const { return opt_.window; }
+    /// The rows one speculative batch step may carry: two windows when there are at least two slots (each slot's
+    /// DFlash guesses keep their whole block window), the window itself otherwise.
+    int max_step_rows() const { return max_step_rows_; }
     /// The tokens of a block's window: the known one and its guesses.  A block drafter with more rows (DFlash-2)
     /// takes the whole engine window; the nextn block's guesses are four tokens.
     int block_window() const;
@@ -802,6 +805,7 @@ protected:
     mutable int route_used_ = 0;  ///< the experts a route() call picks: n_used_, or --resident-topk's K in a
                                   ///< decode window (set by moe_rows, which knows the call's size)
     int rows_ = 1;            ///< tokens the scratch is sized for
+    int max_step_rows_ = 8;   ///< rows a speculative batch step may carry (logits, at_)
     int read_rows_ = 1;       ///< the most tokens read() takes
     // read()'s calls between two layers: r_ holds two calls' rows, and with more calls than that the others'
     // wait in host memory, copied out and in beside the card's work on the call between

@@ -805,8 +805,9 @@ int serve(Session& ss) {
             const int S = (int) active_slots.size();
             if (S == 0) return true;
             // One DFlash block per slot: 1+got rows share the target's batch window (the solo model uses four rows).
+            const int max_total = std::min(engine.max_step_rows(), engine.max_rows());
             const int per_slot = std::max(1, std::min(engine.block_window(),
-                                                      std::max(1, engine.max_window() / S)));
+                                                      std::max(1, max_total / S)));
             seqs.clear();
             feed.clear();
             try {
@@ -1001,8 +1002,16 @@ int serve(Session& ss) {
             const long b = std::strtol(line.c_str() + (img ? 6 : 5), &e1, 10);
             char* e2 = nullptr;
             const long long mn = std::strtoll(e1, &e2, 10);
-            if (b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || mn < 1 || e2 == e1) {
-                std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", (int) slots.size());
+            if (b < 0 || b >= (long) slots.size() || mn < 1 || e2 == e1) {
+                std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new (slot %ld, max_new %lld)\n",
+                            (int) slots.size(), b, mn);
+                std::fflush(stdout);
+                continue;
+            }
+            if (slots[(size_t) b].active) {
+                const Slot& busy = slots[(size_t) b];
+                std::printf("ERR BGEN: no such free slot (--batch %d): slot %ld is active (produced %lld, max_new "
+                            "%lld, stop %d)\n", (int) slots.size(), b, busy.produced, busy.max_new, (int) busy.stop);
                 std::fflush(stdout);
                 continue;
             }

@@ -2778,6 +2778,7 @@ void Engine::load(const Options& o) {
     // of eight.  The layers are counted by now.
     if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
+    max_step_rows_ = std::max({opt_.window, opt_.batch + 1, opt_.batch >= 2 ? 2 * opt_.window : 0});
     alloc();
     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
     fill_expert_cache();
@@ -2912,7 +2913,7 @@ void Engine::alloc() {
     snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
     if (snap_places_ > 0)
         snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
-    const size_t logit_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s, step()'s
+    const size_t logit_rows = (size_t) max_step_rows_;   // window()'s, step()'s, step_spec()'s
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
     alloc_caches();
@@ -2977,7 +2978,7 @@ void Engine::alloc() {
     }
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
-    const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
+    const size_t at_rows = (size_t) max_step_rows_;   // window()'s tokens, step()'s, step_spec()'s
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_ = (long long*) hmalloc(at_rows * 2 * sizeof(long long), "pinned memory");
     h_rl_ = (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory");
@@ -5181,7 +5182,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) { step_impl(seq
 void Engine::step_spec(const int* seqs, const int32_t* tokens, int n) { step_impl(seqs, tokens, n, true); }
 
 void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, bool spec) {
-    const int cap = std::max(opt_.window, opt_.batch + 1);
+    const int cap = max_step_rows_;
     if (n < 1 || n > rows_ || (spec ? n > cap : n > std::min(rows_, sequences())))
         throw std::logic_error(spec ? "step_spec takes 1 to the batch window's tokens"
                                     : "step takes 1 to sequences() tokens");
