@@ -30,20 +30,30 @@ public:
     /// Load the weights from the drafter GGUF, bind the target's output head (device weights, GGML type, input and
     /// output sizes) and the mask token's raw embedding row (n_embd floats on the host).  Throws on mismatch.
     void load(Shards& dg, const void* head_w_dev, uint32_t head_type, int head_n_in, int head_n_out,
-              const float* mask_emb_host, int n_vocab, void* stream);
+              const float* mask_emb_host, int n_vocab, int n_slots, void* stream);
     /// The 0-based target layers whose residuals (after the layer) are the fc taps.
     const std::vector<int>& tap_layers() const { return tap_layers_; }
     int mask_token() const { return mask_token_; }
     int block_size() const { return block_; }
 
-    /// Ingest context rows: taps_dev is [n][taps * n_embd] (row-major) at positions [pos0, pos0 + n).
-    void context(const float* taps_dev, int n, int64_t pos0, void* stream);
-    /// A draft round: the anchor token at `pos` (its raw embedding row on the host), returns draft i (0 = the
-    /// token after the anchor) and the selector's chance of it.  The block and selector run once, at i == 0.
-    int32_t draft(int32_t anchor, const float* anchor_emb_host, int64_t pos, int i, int max_drafts, float* prob,
-                  void* stream);
-    /// Drop the cache: after a sequence state is loaded, the rings hold no rows of it.
+    /// Ingest context rows of sequence `slot`: taps_dev is [n][taps * n_embd] (row-major) at positions
+    /// [pos0, pos0 + n).
+    void context(int slot, const float* taps_dev, int n, int64_t pos0, void* stream);
+    /// A draft round for sequence `slot`: the anchor token at `pos` (its raw embedding row on the host), returns
+    /// draft i (0 = the token after the anchor) and the selector's chance of it.  The block and selector run once,
+    /// at i == 0.
+    int32_t draft(int slot, int32_t anchor, const float* anchor_emb_host, int64_t pos, int i, int max_drafts,
+                  float* prob, void* stream);
+    /// Run the block once for sequence `slot` and write up to max_drafts guesses into ids/probs (either may be
+    /// null).  Returns how many were written.
+    int draft_all(int slot, int32_t anchor, const float* anchor_emb_host, int64_t pos, int max_drafts, int32_t* ids,
+                  float* probs, void* stream);
+    /// Drop the rings and cached draft block for one sequence (after a state is loaded, or a sequence is reset).
+    void reset_slot(int slot, void* stream);
+    /// Drop every sequence's rings and cached blocks.
     void reset();
+    /// Sequence `to` gets sequence `from`'s rings; its cached draft block is dropped.
+    void copy_slot(int from, int to, void* stream);
 
 private:
     struct Mat {
@@ -55,14 +65,14 @@ private:
         Mat wq, wk, wv, wo, gate, up, down, attn_conv_proj, ffn_conv_proj;
         const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
         const float *attn_base = nullptr, *ffn_base = nullptr;   ///< [2 sides][2 taps][n_embd]
-        uint16_t *k_ring = nullptr, *v_ring = nullptr;           ///< [cap][n_kv * head_dim] fp16
+        std::vector<uint16_t*> k_ring, v_ring;                   ///< one ring per sequence: [cap][n_kv * head_dim] fp16
     };
 
     void release();
     void* dev_alloc(size_t bytes, const char* what);
     void linear(const Mat& w, const float* x, float* y, int rows, void* stream);
     void ring_store(const float* x, uint16_t* ring, int width, int64_t pos, int n, void* stream);
-    void select_path(int d, int32_t anchor, const float* hp, const float* topv, const int32_t* topi);
+    void select_path(int slot, int d, int32_t anchor, const float* hp, const float* topv, const int32_t* topi);
 
     Shards* dg_ = nullptr;
     Mmq* mmq_ = nullptr;
@@ -92,11 +102,15 @@ private:
 
     // host side
     std::vector<float> mask_emb_, emb_host_;
-    std::vector<int32_t> cached_ids_;
-    std::vector<float> cached_probs_;
-    int cached_d_ = 0;
-    int64_t cached_pos_ = -1;
-    int32_t cached_anchor_ = -1;
+    struct DraftCache {
+        std::vector<int32_t> ids;
+        std::vector<float> probs;
+        int d = 0;
+        int64_t pos = -1;
+        int32_t anchor = -1;
+    };
+    int n_slots_ = 1;
+    std::vector<DraftCache> caches_;
 };
 
 }  // namespace strata::poly

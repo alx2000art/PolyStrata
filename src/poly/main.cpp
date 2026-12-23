@@ -752,12 +752,14 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
 }
 
 // A batch slot (--batch): a request that goes on in a sequence of its own, slot b in sequence b + 1, written with
-// the others a token each at a time (Engine::step()).  Its prompt is read in sequence 0, which the conversation
-// cache knows, and copied over.
+// the others a token each at a time (Engine::step()), or, when the model has a DFlash-2 drafter, with a verified
+// window of guesses per slot (Engine::step_spec(), one block per active slot).  Its prompt is read in sequence 0,
+// which the conversation cache knows, and copied over.
 struct Slot {
     bool active = false, stop = false;
     int32_t next = 0;               // picked and not fed yet
     long long produced = 0, max_new = 0;
+    long long offered = 0, accepted = 0;   // DFlash drafts put through the window, and accepted
     Sampling s;
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
@@ -774,6 +776,9 @@ int serve(Session& ss) {
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 (long long) engine.vram_free_mib(), (int) slots.size());
     std::printf("READY %d stop\n", engine.max_context());
+    if (engine.draft_batch() && !slots.empty())
+        std::fprintf(stderr, "strata-poly: batch slots use DFlash-2 speculation (up to %d rows per active slot, "
+                             "within %d-row windows)\n", engine.block_window(), engine.max_window());
     std::fflush(stdout);
 
     static Lines lines;   // its thread may still be in a read when this function returns
@@ -789,7 +794,98 @@ int serve(Session& ss) {
     std::vector<int> seqs;
     std::vector<int32_t> feed;
     std::vector<size_t> which;
+    std::vector<int> active_slots, row_first, row_rows, keep_counts;
     const auto step = [&] {
+        if (engine.draft_batch()) {
+            active_slots.clear();
+            row_first.assign(slots.size(), -1);
+            row_rows.assign(slots.size(), 0);
+            for (size_t b = 0; b < slots.size(); ++b)
+                if (slots[b].active) active_slots.push_back((int) b);
+            const int S = (int) active_slots.size();
+            if (S == 0) return true;
+            // One DFlash block per slot: 1+got rows share the target's batch window (the solo model uses four rows).
+            const int per_slot = std::max(1, std::min(engine.block_window(),
+                                                      std::max(1, engine.max_window() / S)));
+            seqs.clear();
+            feed.clear();
+            try {
+                for (int ai = 0; ai < S; ++ai) {
+                    const int b = active_slots[(size_t) ai];
+                    Slot& sl = slots[(size_t) b];
+                    const int64_t pos = (int64_t) sl.held.size();
+                    const long long remaining = sl.max_new - sl.produced;
+                    const long long room = (long long) engine.max_context() - pos;
+                    int want = per_slot - 1;
+                    want = (int) std::min<long long>(want, std::max<long long>(0, remaining - 1));
+                    want = (int) std::min<long long>(want, std::max<long long>(0, room - 1));
+                    if (sl.stop) want = 0;
+                    int32_t ids[8] = {};
+                    int got = 0;
+                    if (want > 0) got = engine.draft_dflash(b + 1, sl.next, pos, want, ids, nullptr);
+                    got = std::min(got, want);
+                    row_first[(size_t) b] = (int) seqs.size();
+                    row_rows[(size_t) b] = 1 + got;
+                    seqs.push_back(b + 1);
+                    feed.push_back(sl.next);
+                    for (int j = 0; j < got; ++j) {
+                        seqs.push_back(b + 1);
+                        feed.push_back(ids[j]);
+                    }
+                }
+                engine.step_spec(seqs.data(), feed.data(), (int) seqs.size());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+                std::printf("ERR %s\n", e.what());
+                std::fflush(stdout);
+                return false;
+            }
+            keep_counts.assign((size_t) S, 1);
+            for (int ai = 0; ai < S; ++ai) {
+                const int b = active_slots[(size_t) ai];
+                Slot& sl = slots[(size_t) b];
+                const int first = row_first[(size_t) b], rows = row_rows[(size_t) b];
+                int processed = 0;
+                bool finished = false;
+                int32_t last_y = 0;
+                for (int j = 0; j < rows; ++j) {
+                    sl.held.push_back(feed[(size_t) first + (size_t) j]);
+                    const int32_t y = (int32_t) slot_sampler.pick(engine.logits_of(first + j), engine.n_vocab(), sl.s,
+                                                                  sl.held, sl.rng);
+                    ++sl.produced;
+                    ++processed;
+                    last_y = y;
+                    std::printf("BT %d %d\n", b, (int) y);
+                    const char* fin = ss.is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                    : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
+                    if (fin) {
+                        std::printf("BDONE %d %lld %s %.1f\n", b, sl.produced, fin, ms_since(sl.t0));
+                        sl.active = false;
+                        finished = true;
+                        break;
+                    }
+                    if (j + 1 < rows && y == feed[(size_t) first + (size_t) j + 1]) continue;
+                    break;
+                }
+                keep_counts[(size_t) ai] = processed;
+                sl.next = last_y;
+                sl.offered += rows - 1;
+                sl.accepted += std::max(0, processed - 1);
+                if (finished && sl.offered > 0)
+                    std::fprintf(stderr, "strata batch: slot %d: %lld of %lld DFlash drafts accepted\n", b,
+                                 sl.accepted, sl.offered);
+            }
+            try {
+                engine.commit_spec(keep_counts.data(), S);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+                std::printf("ERR %s\n", e.what());
+                std::fflush(stdout);
+                return false;
+            }
+            std::fflush(stdout);
+            return true;
+        }
         seqs.clear();
         feed.clear();
         which.clear();

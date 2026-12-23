@@ -362,6 +362,10 @@ public:
     /// context.  logits() is left alone.  An architecture may guess with a small model of its own instead of a
     /// block (draft_step()); the calls are the same.
     bool drafts() const { return next_ ? next_->drafts() : draft_ || eagle3_ != nullptr || dflash2_ != nullptr; }
+    /// DFlash-2 only: run the block once for `token` at `pos` of sequence `seq`, writing up to max_drafts guesses
+    /// into ids/probs (either may be null).  Returns how many were written.  Unlike draft(), this does not need
+    /// the sequence bound and leaves the model's scratch and draft cache untouched.
+    int draft_dflash(int seq, int32_t token, int64_t pos, int max_drafts, int32_t* ids, float* probs);
     /// DBG(eagle3) STRATA_EAGLE_TAPS_ONLY=1: capture the decode taps and never ask the head.
     /// The dumps for TRAINING need exactly this: with --window >1 the neighbouring rows are the
     /// head's own guesses, so the trainer's next-row label would be the head's proposal rather
@@ -445,6 +449,13 @@ public:
     /// with logits would on its own.  logits_of(i) then holds the scores of what follows tokens[i].  The sequences
     /// differ; none of them has pictures past its position.  The bound sequence stays bound.
     void step(const int* seqs, const int32_t* tokens, int n);
+    /// A speculative batch step (DFlash-2, one card, dense model): a sequence may own several consecutive rows.
+    /// Rows of one sequence must be adjacent in seqs[] and are fed at positions pos, pos+1, ...; logits_of(i)
+    /// follows tokens[i].  The sequences' positions do not move until commit_spec().
+    void step_spec(const int* seqs, const int32_t* tokens, int n);
+    /// Commit keep[k] rows (1 to the rows fed) for the k-th distinct sequence of the last step_spec(), in the
+    /// order the sequences first appeared.
+    void commit_spec(const int* keep, int n_sequences);
     /// Sequence `to` becomes what sequence `from` is: its position, state, rows and pictures, copied on the card.
     void copy_seq(int from, int to);
 
@@ -1091,6 +1102,12 @@ protected:
     Eagle3* eagle3_ = nullptr;                     ///< the EAGLE-3 drafter (the head's weights, its KV)
     DFlash2* dflash2_ = nullptr;                   ///< the DFlash-2 drafter (dflash2.hpp)
     float* df2_emb_ = nullptr;                     ///< the anchor token's raw embedding (host), a draft round
+    struct SpecGroup {
+        int seq = 0, first = 0, rows = 0;
+        int64_t at0 = 0;
+    };
+    std::vector<SpecGroup> spec_groups_;           ///< step_spec()'s rows until commit_spec()
+    void step_impl(const int* seqs, const int32_t* tokens, int n, bool spec);
     void dense_tap(int il, int n);                 ///< a dense architecture's layer end: the DFlash-2 taps
     int eagle_dbg_ = 0;                            ///< the draft() debug prints left (3 then silent)
     float* taps_host_ = nullptr;                   ///< the read's taps on the host, a plane a tap (tap x row)

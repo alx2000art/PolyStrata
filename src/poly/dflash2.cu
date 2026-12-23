@@ -186,9 +186,8 @@ void DFlash2::release() {
     xil_ = nullptr;
     q8x_bytes_ = 0;
     vram_bytes_ = 0;
-    cached_d_ = 0;
-    cached_pos_ = -1;
-    cached_anchor_ = -1;
+    n_slots_ = 1;
+    caches_.clear();
 }
 
 void* DFlash2::dev_alloc(size_t bytes, const char* what) {
@@ -206,9 +205,11 @@ void* DFlash2::dev_alloc(size_t bytes, const char* what) {
 }
 
 void DFlash2::load(Shards& dg, const void* head_w_dev, uint32_t head_type, int head_n_in, int head_n_out,
-                   const float* mask_emb_host, int n_vocab, void* stream) {
+                   const float* mask_emb_host, int n_vocab, int n_slots, void* stream) {
     release();
     dg_ = &dg;
+    n_slots_ = std::max(n_slots, 1);
+    caches_.assign((size_t) n_slots_, DraftCache{});
     const auto get_i = [&](const char* k) -> int64_t {
         const MetaValue* v = dg.get(k);
         if (!v || !v->is_num()) throw std::runtime_error(std::string("dflash2: the drafter GGUF has no ") + k);
@@ -339,10 +340,16 @@ void DFlash2::load(Shards& dg, const void* head_w_dev, uint32_t head_type, int h
         L.down = mat(nm("ffn_down.weight").c_str(), n_ff_, N_);
         L.attn_conv_proj = mat(nm("attn_conv_proj.weight").c_str(), N_, dyn_dim_);
         L.ffn_conv_proj = mat(nm("ffn_conv_proj.weight").c_str(), N_, dyn_dim_);
-        L.k_ring = (uint16_t*) dev_alloc((size_t) cap_ * kd * sizeof(uint16_t), "dflash2 k ring");
-        L.v_ring = (uint16_t*) dev_alloc((size_t) cap_ * kd * sizeof(uint16_t), "dflash2 v ring");
-        ck(cudaMemsetAsync(L.k_ring, 0, (size_t) cap_ * kd * sizeof(uint16_t), cs(stream)), "dflash2 k ring");
-        ck(cudaMemsetAsync(L.v_ring, 0, (size_t) cap_ * kd * sizeof(uint16_t), cs(stream)), "dflash2 v ring");
+        L.k_ring.resize((size_t) n_slots_);
+        L.v_ring.resize((size_t) n_slots_);
+        for (int s = 0; s < n_slots_; ++s) {
+            L.k_ring[(size_t) s] = (uint16_t*) dev_alloc((size_t) cap_ * kd * sizeof(uint16_t), "dflash2 k ring");
+            L.v_ring[(size_t) s] = (uint16_t*) dev_alloc((size_t) cap_ * kd * sizeof(uint16_t), "dflash2 v ring");
+            ck(cudaMemsetAsync(L.k_ring[(size_t) s], 0, (size_t) cap_ * kd * sizeof(uint16_t), cs(stream)),
+               "dflash2 k ring");
+            ck(cudaMemsetAsync(L.v_ring[(size_t) s], 0, (size_t) cap_ * kd * sizeof(uint16_t), cs(stream)),
+               "dflash2 v ring");
+        }
     }
 
     const int R = std::max(kContextChunk, block_);
@@ -378,19 +385,48 @@ void DFlash2::load(Shards& dg, const void* head_w_dev, uint32_t head_type, int h
     mmq_ = new Mmq();
 
     ck(cudaStreamSynchronize(cs(stream)), "dflash2 load");
-    std::fprintf(stderr, "strata-poly: the DFlash-2 drafter loaded (%d layers, block %d, %d taps, %.2f GiB)\n",
-                 n_layer_, block_, taps_, (double) vram_bytes_ / (1024.0 * 1024.0 * 1024.0));
+    std::fprintf(stderr, "strata-poly: the DFlash-2 drafter loaded (%d layers, block %d, %d taps, %d slots, %.2f GiB)\n",
+                 n_layer_, block_, taps_, n_slots_, (double) vram_bytes_ / (1024.0 * 1024.0 * 1024.0));
 }
 
 void DFlash2::reset() {
     cudaDeviceSynchronize();   // the engine's stream is not the legacy one: let the queued launches finish first
+    const size_t bytes = (size_t) cap_ * n_kv_ * hd_ * sizeof(uint16_t);
     for (const Layer& L : layers_) {
-        if (L.k_ring) cudaMemset(L.k_ring, 0, (size_t) cap_ * n_kv_ * hd_ * sizeof(uint16_t));
-        if (L.v_ring) cudaMemset(L.v_ring, 0, (size_t) cap_ * n_kv_ * hd_ * sizeof(uint16_t));
+        for (uint16_t* p : L.k_ring)
+            if (p) cudaMemset(p, 0, bytes);
+        for (uint16_t* p : L.v_ring)
+            if (p) cudaMemset(p, 0, bytes);
     }
-    cached_d_ = 0;
-    cached_pos_ = -1;
-    cached_anchor_ = -1;
+    caches_.assign((size_t) std::max(n_slots_, 1), DraftCache{});
+}
+
+void DFlash2::reset_slot(int slot, void* stream) {
+    if (slot < 0 || slot >= n_slots_) throw std::logic_error("dflash2: reset_slot: no such sequence");
+    const size_t bytes = (size_t) cap_ * n_kv_ * hd_ * sizeof(uint16_t);
+    for (const Layer& L : layers_) {
+        if (L.k_ring[(size_t) slot])
+            ck(cudaMemsetAsync(L.k_ring[(size_t) slot], 0, bytes, cs(stream)), "dflash2 reset k ring");
+        if (L.v_ring[(size_t) slot])
+            ck(cudaMemsetAsync(L.v_ring[(size_t) slot], 0, bytes, cs(stream)), "dflash2 reset v ring");
+    }
+    caches_[(size_t) slot] = DraftCache{};
+}
+
+void DFlash2::copy_slot(int from, int to, void* stream) {
+    if (from < 0 || from >= n_slots_ || to < 0 || to >= n_slots_)
+        throw std::logic_error("dflash2: copy_slot: no such sequence");
+    if (from == to) return;
+    const size_t bytes = (size_t) cap_ * n_kv_ * hd_ * sizeof(uint16_t);
+    for (const Layer& L : layers_) {
+        ck(cudaMemcpyAsync(L.k_ring[(size_t) to], L.k_ring[(size_t) from], bytes, cudaMemcpyDeviceToDevice,
+                           cs(stream)),
+           "dflash2 copy k ring");
+        ck(cudaMemcpyAsync(L.v_ring[(size_t) to], L.v_ring[(size_t) from], bytes, cudaMemcpyDeviceToDevice,
+                           cs(stream)),
+           "dflash2 copy v ring");
+    }
+    caches_[(size_t) to] = DraftCache{};
 }
 
 void DFlash2::linear(const Mat& w, const float* x, float* y, int rows, void* stream) {
@@ -442,8 +478,9 @@ void DFlash2::ring_store(const float* x, uint16_t* ring, int width, int64_t pos,
     }
 }
 
-void DFlash2::context(const float* taps_dev, int n, int64_t pos0, void* stream) {
+void DFlash2::context(int slot, const float* taps_dev, int n, int64_t pos0, void* stream) {
     if (!fc_.p) throw std::runtime_error("dflash2: context before load");
+    if (slot < 0 || slot >= n_slots_) throw std::logic_error("dflash2: context: no such sequence");
     if (n <= 0) return;
     if (n_vocab_ <= 0 || cap_ <= 0) throw std::runtime_error("dflash2: context before load");
     const int tap_n = taps_ * N_;
@@ -458,13 +495,14 @@ void DFlash2::context(const float* taps_dev, int n, int64_t pos0, void* stream) 
             linear(L.wk, xn_, kraw_, m, stream);
             linear(L.wv, xn_, v_, m, stream);
             head_norm_rope(kraw_, hd_, L.k_norm, kn_, hd_, n_kv_, hd_, theta_scale_, p0, m, eps_, stream);
-            ring_store(kn_, L.k_ring, (int) kd, p0, m, stream);
-            ring_store(v_, L.v_ring, (int) kd, p0, m, stream);
+            ring_store(kn_, L.k_ring[(size_t) slot], (int) kd, p0, m, stream);
+            ring_store(v_, L.v_ring[(size_t) slot], (int) kd, p0, m, stream);
         }
     }
 }
 
-void DFlash2::select_path(int d, int32_t anchor, const float* hp, const float* topv, const int32_t* topi) {
+void DFlash2::select_path(int slot, int d, int32_t anchor, const float* hp, const float* topv, const int32_t* topi) {
+    DraftCache& c = caches_[(size_t) slot];
     std::vector<float> pred_row((size_t) rank_);
     std::vector<float> scores((size_t) top_k_);
     int32_t prev = anchor;
@@ -493,23 +531,25 @@ void DFlash2::select_path(int d, int32_t anchor, const float* hp, const float* t
             }
         }
         if (best < 0) {
-            cached_ids_[(size_t) p] = 0;
-            cached_probs_[(size_t) p] = 0.f;
+            c.ids[(size_t) p] = 0;
+            c.probs[(size_t) p] = 0.f;
             prev = 0;
             continue;
         }
         double z = 0.0;
         for (int k = 0; k < top_k_; ++k)
             if (scores[(size_t) k] > -INFINITY) z += std::exp(double(scores[(size_t) k] - best_s));
-        cached_ids_[(size_t) p] = best_id;
-        cached_probs_[(size_t) p] = z > 0.0 ? float(1.0 / z) : 0.f;
+        c.ids[(size_t) p] = best_id;
+        c.probs[(size_t) p] = z > 0.0 ? float(1.0 / z) : 0.f;
         prev = best_id;
     }
 }
 
-int32_t DFlash2::draft(int32_t anchor, const float* anchor_emb_host, int64_t pos, int i, int max_drafts, float* prob,
-                       void* stream) {
+int32_t DFlash2::draft(int slot, int32_t anchor, const float* anchor_emb_host, int64_t pos, int i, int max_drafts,
+                       float* prob, void* stream) {
     if (!fc_.p) throw std::runtime_error("dflash2: draft before load");
+    if (slot < 0 || slot >= n_slots_) throw std::logic_error("dflash2: draft: no such sequence");
+    DraftCache& c = caches_[(size_t) slot];
     if (i == 0) {
         const int d = std::clamp(max_drafts, 1, block_ - 1);
         if (!anchor_emb_host) throw std::runtime_error("dflash2: no anchor embedding");
@@ -534,10 +574,10 @@ int32_t DFlash2::draft(int32_t anchor, const float* anchor_emb_host, int64_t pos
             linear(L.wv, conv_, v_, B, stream);
             head_norm_rope(qraw_, hd_, L.q_norm, qn_, hd_, n_head_, hd_, theta_scale_, s, B, eps_, stream);
             head_norm_rope(kraw_, hd_, L.k_norm, kn_, hd_, n_kv_, hd_, theta_scale_, s, B, eps_, stream);
-            ring_store(kn_, L.k_ring, (int) kd, s, B, stream);
-            ring_store(v_, L.v_ring, (int) kd, s, B, stream);
-            attend(qn_, L.k_ring, L.v_ring, s, B, score_, B, ao_, hd_, n_head_, n_kv_, scale, stream, window_, cap_,
-                   true);
+            ring_store(kn_, L.k_ring[(size_t) slot], (int) kd, s, B, stream);
+            ring_store(v_, L.v_ring[(size_t) slot], (int) kd, s, B, stream);
+            attend(qn_, L.k_ring[(size_t) slot], L.v_ring[(size_t) slot], s, B, score_, B, ao_, hd_, n_head_, n_kv_,
+                   scale, stream, window_, cap_, true);
             linear(L.wo, ao_, tmp_, B, stream);
             df2_conv_finish_add_kernel<<<dim3((N_ + 255) / 256, B), 256, 0, cs(stream)>>>(
                 tmp_, dyn_, dyn_dim_, 2 * groups_, L.attn_base + 2 * (size_t) N_, x_, N_, group_, B);
@@ -564,19 +604,33 @@ int32_t DFlash2::draft(int32_t anchor, const float* anchor_emb_host, int64_t pos
         ck(cudaMemcpy(hp_h.data(), hp_, hp_h.size() * sizeof(float), cudaMemcpyDeviceToHost), "dflash2 hp");
         ck(cudaMemcpy(tv_h.data(), top_val_, tv_h.size() * sizeof(float), cudaMemcpyDeviceToHost), "dflash2 top");
         ck(cudaMemcpy(ti_h.data(), top_idx_, ti_h.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "dflash2 ids");
-        cached_ids_.assign((size_t) d, 0);
-        cached_probs_.assign((size_t) d, 0.f);
-        select_path(d, anchor, hp_h.data(), tv_h.data(), ti_h.data());
-        cached_d_ = d;
-        cached_pos_ = pos;
-        cached_anchor_ = anchor;
+        c.ids.assign((size_t) d, 0);
+        c.probs.assign((size_t) d, 0.f);
+        select_path(slot, d, anchor, hp_h.data(), tv_h.data(), ti_h.data());
+        c.d = d;
+        c.pos = pos;
+        c.anchor = anchor;
     }
-    if (i < 0 || i >= cached_d_) {
+    if (i < 0 || i >= c.d) {
         if (prob) *prob = 0.f;
         return 0;
     }
-    if (prob) *prob = cached_probs_[(size_t) i];
-    return cached_ids_[(size_t) i];
+    if (prob) *prob = c.probs[(size_t) i];
+    return c.ids[(size_t) i];
+}
+
+int DFlash2::draft_all(int slot, int32_t anchor, const float* anchor_emb_host, int64_t pos, int max_drafts,
+                       int32_t* ids, float* probs, void* stream) {
+    if (slot < 0 || slot >= n_slots_) throw std::logic_error("dflash2: draft_all: no such sequence");
+    const int want = std::clamp(max_drafts, 1, block_ - 1);
+    draft(slot, anchor, anchor_emb_host, pos, 0, want, nullptr, stream);
+    const DraftCache& c = caches_[(size_t) slot];
+    const int n = std::min(want, c.d);
+    for (int i = 0; i < n; ++i) {
+        if (ids) ids[i] = c.ids[(size_t) i];
+        if (probs) probs[i] = c.probs[(size_t) i];
+    }
+    return n;
 }
 
 }  // namespace strata::poly

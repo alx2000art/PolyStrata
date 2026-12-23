@@ -938,6 +938,7 @@ void Engine::copy_seq(int from, int to) {
             if (bytes) ck(cudaMemcpyAsync(bufs_[i].p, b.p, bytes, cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq");
         }
         ck(cudaMemcpyAsync(state_, state, state_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq");
+        if (dflash2_) dflash2_->copy_slot(from, to, st_);
         ck(cudaStreamSynchronize(cs(st_)), "copy_seq");
         pos_ = pos;
         images_ = images;
@@ -2732,8 +2733,8 @@ void Engine::load(const Options& o) {
     if (draft_is_dflash2_) {
         if (!dynamic_cast<MuseGlimmer*>(this))
             throw std::runtime_error("the DFlash-2 drafter is supported for muse-glimmer models only");
-        if (!opt_.layer_split.empty() || opt_.batch > 0)
-            throw std::runtime_error("the DFlash-2 drafter needs one card and --batch 0");
+        if (!opt_.layer_split.empty())
+            throw std::runtime_error("the DFlash-2 drafter needs one card (no --layer-split)");
         const MetaValue* m = dg_ ? dg_->get("tokenizer.ggml.mask_token_id") : nullptr;
         if (!m || !m->is_num() || (int) m->u < 0 || (int) m->u >= n_vocab_)
             throw std::runtime_error("the DFlash-2 drafter's mask token is outside the vocabulary");
@@ -2742,7 +2743,8 @@ void Engine::load(const Options& o) {
         if (!output_.p) throw std::runtime_error("the DFlash-2 drafter needs the output head on this card");
         try {
             dflash2_ = new DFlash2();
-            dflash2_->load(*dg_, output_.p, output_.type, output_.n_in, output_.n_out, mask.data(), n_vocab_, st_);
+            dflash2_->load(*dg_, output_.p, output_.type, output_.n_in, output_.n_out, mask.data(), n_vocab_,
+                           opt_.batch + 1, st_);
         } catch (...) {
             delete dflash2_;
             dflash2_ = nullptr;
@@ -3209,7 +3211,7 @@ void Engine::save_profile() const {
 void Engine::reset() {
     OnCard here(device_, split_);
     ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
-    if (dflash2_) dflash2_->reset();
+    if (dflash2_) dflash2_->reset_slot(bound_, st_);
     pos_ = 0;
     ahead_pos_ = -1;
     if (next_) next_->reset();
@@ -3326,7 +3328,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     ck(cudaMemcpy(state_, src, state_n_ * sizeof(float), cudaMemcpyHostToDevice), "load state");
     load_extra(src + state_n_ * sizeof(float), pos);
     if (eagle3_) eagle3_->load_state(src + card_state_bytes(), pos);
-    if (dflash2_) dflash2_->reset();   // the rings are not part of the saved state: rebuild them from new context
+    if (dflash2_) dflash2_->reset_slot(bound_, st_);   // the rings are not part of the saved state: rebuild them from new context
     pos_ = pos;
     ahead_pos_ = -1;
     if (next_) next_->load_state(src + card_state_bytes_all(), pos);
@@ -5163,21 +5165,45 @@ void Engine::run(const int32_t* tokens, int n) {
 // these tokens missing, which makes its guesses worse and its tokens no different.  On several cards each takes the
 // rows from the one before it, a row a sequence in the same order (pass_ from its start), and the last one gives the
 // logits.
-void Engine::step(const int* seqs, const int32_t* tokens, int n) {
-    if (n < 1 || n > std::min(rows_, sequences())) throw std::logic_error("step takes 1 to sequences() tokens");
+void Engine::step(const int* seqs, const int32_t* tokens, int n) { step_impl(seqs, tokens, n, false); }
+void Engine::step_spec(const int* seqs, const int32_t* tokens, int n) { step_impl(seqs, tokens, n, true); }
+
+void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, bool spec) {
+    const int cap = std::max(opt_.window, opt_.batch + 1);
+    if (n < 1 || n > rows_ || (spec ? n > cap : n > std::min(rows_, sequences())))
+        throw std::logic_error(spec ? "step_spec takes 1 to the batch window's tokens"
+                                    : "step takes 1 to sequences() tokens");
+    if (spec && (!dflash2_ || !batch_heads() || recurrent_floats() != 0))
+        throw std::logic_error("step_spec needs a DFlash-2 drafter on a one-card dense model");
     OnCard here(device_, split_);
     end_read();
     const int home = bound_;
     const auto use = [&](int s) { hold(s); };
     std::vector<int64_t> at((size_t) n);
+    std::vector<SpecGroup> groups;
+    std::vector<int> group_of(seqs_.size(), -1);
     for (int i = 0; i < n; ++i) {
-        if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
-            throw std::logic_error("step: no such sequence, or one twice");
-        use(seqs[i]);
+        const int s = seqs[i];
+        if (s < 0 || s >= sequences()) throw std::logic_error("step: no such sequence");
+        if (!spec && std::count(seqs, seqs + i, s)) throw std::logic_error("step: no such sequence, or one twice");
+        if (spec && i > 0 && s == seqs[i - 1]) {
+            at[(size_t) i] = at[(size_t) i - 1] + 1;
+            if (at[(size_t) i] + 1 > opt_.max_context)
+                throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+            use(s);
+            cover(at[(size_t) i] + 1);
+            ++groups.back().rows;
+            continue;
+        }
+        if (spec && group_of[(size_t) s] >= 0)
+            throw std::logic_error("step_spec: rows of one sequence must be consecutive");
+        use(s);
         if (pos_ + 1 > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
         cover(pos_ + 1);
         at[(size_t) i] = pos_;
+        groups.push_back({s, i, 1, pos_});
+        if (spec) group_of[(size_t) s] = (int) groups.size() - 1;
     }
 
     ck(cudaStreamSynchronize(cs(st_)), "step");
@@ -5345,13 +5371,49 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
            "logits");
         ck(cudaStreamSynchronize(cs(st_)), "step");
     }
-    for (int i = 0; i < n; ++i) {
-        use(seqs[i]);
-        pos_ = at[(size_t) i] + 1;
-        ahead_pos_ = -1;
+    if (dflash2_ && dspark_taps_n_ > 0) {
+        for (const SpecGroup& g : groups)
+            dflash2_->context(g.seq, dspark_taps_ + (size_t) g.first * dspark_taps_n_ * n_embd_, g.rows, g.at0, st_);
+    }
+    if (!spec) {
+        for (const SpecGroup& g : groups) {
+            const int64_t np = g.at0 + 1;
+            if (g.seq == bound_) {
+                pos_ = np;
+                ahead_pos_ = -1;
+            } else {
+                Seq& q = seqs_[(size_t) g.seq];
+                q.pos = np;
+                q.ahead_pos = -1;
+            }
+        }
+        stats_.tokens += n;
+    } else {
+        spec_groups_ = std::move(groups);
     }
     use(home);
-    stats_.tokens += n;
+}
+
+void Engine::commit_spec(const int* keep, int n_sequences) {
+    if (n_sequences != (int) spec_groups_.size() || (!keep && n_sequences > 0))
+        throw std::logic_error("commit_spec: the keep counts do not match the last step_spec");
+    for (int i = 0; i < n_sequences; ++i)
+        if (keep[i] < 1 || keep[i] > spec_groups_[(size_t) i].rows)
+            throw std::logic_error("commit_spec: keep is outside the rows fed");
+    for (int i = 0; i < n_sequences; ++i) {
+        const SpecGroup& g = spec_groups_[(size_t) i];
+        const int64_t np = g.at0 + keep[i];
+        if (g.seq == bound_) {
+            pos_ = np;
+            ahead_pos_ = -1;
+        } else {
+            Seq& q = seqs_[(size_t) g.seq];
+            q.pos = np;
+            q.ahead_pos = -1;
+        }
+        stats_.tokens += keep[i];
+    }
+    spec_groups_.clear();
 }
 
 void Engine::shift_rows(ptrdiff_t by) {
@@ -5530,7 +5592,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     // behind the logits: the caller has them while the card does this
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
     // the drafter's rings follow the tokens this call fed, after the head that needed no rows of them
-    if (dflash2_ && !in_read_ && dspark_taps_n_ > 0) dflash2_->context(dspark_taps_, n, pos_, st_);
+    if (dflash2_ && !in_read_ && dspark_taps_n_ > 0) dflash2_->context(bound_, dspark_taps_, n, pos_, st_);
     pos_ += n;
     stats_.tokens += n;
 }
@@ -5697,7 +5759,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             } else {
                 eval(tokens + call.at, call.m, false);
             }
-            if (dflash2_ && !next_) dflash2_->context(dspark_taps_, call.m, call_pos, st_);
+            if (dflash2_ && !next_) dflash2_->context(bound_, dspark_taps_, call.m, call_pos, st_);
             if (call.mark >= 0 && marks[call.mark].state) {
                 behind.wait();
                 save_state(marks[call.mark].state);
@@ -6016,7 +6078,7 @@ void Engine::eagle_read_tail(const int32_t* tokens, int n) {
                                cudaMemcpyHostToDevice, cs(st_)),
                "the taps back");
             ck(cudaStreamSynchronize(cs(st_)), "the taps back");
-            dflash2_->context(dspark_taps_, m, taps_pos0_ + p, st_);
+            dflash2_->context(bound_, dspark_taps_, m, taps_pos0_ + p, st_);
         }
     }
     // STRATA_EAGLE_DUMP_TAPS=<dir>: this read's rows as one training block of the head's fine-tune -
@@ -6238,7 +6300,7 @@ void Engine::window(const int32_t* tokens, int t) {
     ck(cudaStreamSynchronize(cs(st_)), "window");
     if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
     recorded_ = recorded_ || recorded;
-    if (dflash2_ && !in_read_ && dspark_taps_n_ > 0) dflash2_->context(dspark_taps_, t, pos_, st_);
+    if (dflash2_ && !in_read_ && dspark_taps_n_ > 0) dflash2_->context(bound_, dspark_taps_, t, pos_, st_);
     win_ = t;
 }
 
@@ -6379,6 +6441,18 @@ void Engine::draft_step(int32_t token, int i) {
     finish_logits(logits_, 1);
 }
 
+int Engine::draft_dflash(int seq, int32_t token, int64_t pos, int max_drafts, int32_t* ids, float* probs) {
+    if (!dflash2_) throw std::logic_error("draft_dflash: no DFlash-2 drafter");
+    if (seq < 0 || seq >= sequences()) throw std::logic_error("draft_dflash: no such sequence");
+    if (token < 0 || token >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
+    if (pos < 0 || pos >= opt_.max_context)
+        throw std::logic_error("draft_dflash: the position is outside the context");
+    if (max_drafts < 1) return 0;
+    OnCard here(device_, split_);
+    embed(token, df2_emb_);
+    return dflash2_->draft_all(seq, token, df2_emb_, pos, max_drafts, ids, probs, st_);
+}
+
 int32_t Engine::draft(int32_t token, int i, float* prob) {
     if (next_) return next_->draft(token, i, prob);   // the last card has the draft block
     if (dflash2_) {
@@ -6386,7 +6460,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         if (token < 0 || token >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
         if (i == 0) embed(token, df2_emb_);   // the anchor's raw embedding row (the block's row 0)
         const int max_d = std::max(1, std::min(block_window() - 1, dflash2_->block_size() - 1));
-        return dflash2_->draft(token, df2_emb_, pos_, i, max_d, prob, st_);
+        return dflash2_->draft(bound_, token, df2_emb_, pos_, i, max_d, prob, st_);
     }
     if (eagle3_) {
         // the EAGLE-3 drafter: its own one-layer forward and its own linear cache - the position

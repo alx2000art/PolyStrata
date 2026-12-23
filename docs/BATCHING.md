@@ -65,8 +65,10 @@ it, and with the expert cache fixed but guesses on. The tail skip (Qwen3.6's def
 VRAM only where no token of the call ranks it high, so with it a request's text also depends on the others written
 with it.
 
-Not there yet: guesses inside a slot (`--batch-mtp` in the Strata project's engine), `--batch-groups`, and the other
-options of the table below, which are that engine's.
+Not there yet: guesses inside a slot for most `strata-poly` models (`--batch-mtp` in the Strata project's engine),
+`--batch-groups`, and the other options of the table below, which are that engine's.  Muse-Glimmer's DFlash-2
+drafter is the exception: its batch slots verify DFlash guesses when `--draft-model` is loaded (one block per active
+slot per window, up to the `--window` rows in total).
 
 ## Turning it on
 
