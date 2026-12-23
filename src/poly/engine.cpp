@@ -877,15 +877,18 @@ void Engine::take_bound(int s) {
     // Every map travels with its sequence now, but one pointer missed is enough for a replay to reach another
     // conversation's memory - the second window that answered with the first one's text.  So the bound
     // sequence's recordings are dropped and made again: a switch costs a few dozen captures, and no replay can
-    // cross to another conversation whatever the maps do.
-    forget_graphs();
+    // cross to another conversation whatever the maps do.  Dense Muse-Glimmer is the exception: it has no routed
+    // experts or recurrent state to own pointers with a lifetime shorter than the load, and batch steps switch
+    // sequences several times per token - dropping its graphs there would re-record every layer on every window.
+    if (!dynamic_cast<MuseGlimmer*>(this)) forget_graphs();
 }
 
-// Every recorded launch of the bound sequence, let go: the maps emptied, the execs destroyed.  Called when the
-// bound sequence changes (take_bound()) and when the engine ends.
+// Every recorded launch, let go: the maps of every sequence emptied and the execs destroyed.  A parked sequence's
+// maps hold the same exec handles, so they must go with them (clearing only the bound sequence left dangling
+// handles in the others, and cudaGraphLaunch said "invalid argument" on the next switch back).
 void Engine::forget_graphs() {
-    if (graphs_.empty() && passes_.empty() && !tail_) return;
-    ck(cudaStreamSynchronize(cs(st_)), "the recorded launches");
+    const bool had = !graphs_.empty() || !passes_.empty() || !tail_;
+    if (had) ck(cudaStreamSynchronize(cs(st_)), "the recorded launches");
     for (void* g : graphs_) cudaGraphExecDestroy((cudaGraphExec_t) g);
     graphs_.clear();
     passes_.clear();
@@ -898,6 +901,17 @@ void Engine::forget_graphs() {
         L.merged.clear();
         L.card_moe.clear();
         L.rows_heads.clear();
+    }
+    for (Seq& q : seqs_) {
+        q.heads.clear();
+        q.shared.clear();
+        q.shared_run.clear();
+        q.tail.clear();
+        q.merged.clear();
+        q.card_moe.clear();
+        q.rows_heads.clear();
+        q.passes.clear();
+        q.tail_launches = nullptr;
     }
     graph_n_ = 0;
     graph_bytes_ = 0;
