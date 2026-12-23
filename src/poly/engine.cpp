@@ -877,10 +877,8 @@ void Engine::take_bound(int s) {
     // Every map travels with its sequence now, but one pointer missed is enough for a replay to reach another
     // conversation's memory - the second window that answered with the first one's text.  So the bound
     // sequence's recordings are dropped and made again: a switch costs a few dozen captures, and no replay can
-    // cross to another conversation whatever the maps do.  Dense Muse-Glimmer is the exception: it has no routed
-    // experts or recurrent state to own pointers with a lifetime shorter than the load, and batch steps switch
-    // sequences several times per token - dropping its graphs there would re-record every layer on every window.
-    if (!dynamic_cast<MuseGlimmer*>(this)) forget_graphs();
+    // cross to another conversation whatever the maps do.
+    forget_graphs();
 }
 
 // Every recorded launch, let go: the maps of every sequence emptied and the execs destroyed.  A parked sequence's
@@ -5243,7 +5241,10 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, bool spec)
     copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
     const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) n - 1;
-    const bool replay = opt_.graphs && !opt_.dump && (!(mmq_ && n >= mmq_rows_) || g_mmq_graph_);
+    // Speculative batch rows alternate their sequence sets and room buckets on every window; recording a layer
+    // graph for each such key fills VRAM (cudaGraphInstantiate: out of memory) and a switch drops them anyway.
+    // They go direct: one layer's launches for the window are cheap beside the weight products of its rows.
+    const bool replay = !spec && opt_.graphs && !opt_.dump && (!(mmq_ && n >= mmq_rows_) || g_mmq_graph_);
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);
