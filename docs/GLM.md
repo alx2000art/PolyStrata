@@ -275,10 +275,10 @@ goes on from where it stopped, and an edit goes back to the nearest checkpoint.
 
 `strata-poly` with no arguments prints the list, with the options for running it without the server.
 
-`--kv q8_0` is new: it stores the attention K and V caches as ggml Q8_0 blocks and is opt-in for the
-`qwen35moe` models. [Q8_KV.md](Q8_KV.md) has the format, the measured VRAM saving (46.88% at 131072), the
-fp16↔q8_0 parity on Tiel, Ornith and Occamy, and what was left alone (the `strata` engine, `glm5next`, Gemma 4,
-the default path).
+`--kv q8_0` is new: it stores the attention K and V caches as ggml Q8_0 blocks and is opt-in for
+`qwen35moe`, `deepseek4`, `muse-glimmer` and `gemma4` models. [Q8_KV.md](Q8_KV.md) has the format, the
+measured VRAM saving (46.88% at 131072), the fp16↔q8_0 parity on Tiel, Ornith and Occamy, and what was left
+alone (the `strata` engine, `glm5next`, the default path).
 
 ## What is missing
 

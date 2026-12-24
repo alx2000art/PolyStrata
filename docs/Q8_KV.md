@@ -116,8 +116,9 @@ The three run configs (`strata-tiel.json`, `strata-ornith.json` and `strata-occa
 - The `strata` engine, and its own `--kv int8`. Nothing in it changed.
 - `glm5next` / GLM 5.3 Flash (`dsa_attend`): its attention is not the one this cache quantizes, so `--kv q8_0`
   is not offered for it.
-- **Gemma 4 is out of v1.** `--kv q8_0` with a `gemma4` file is rejected cleanly at load
-  (`--kv q8_0 is only supported for qwen35moe models in v1; this is a 'gemma4' model`), not run.
+- **Gemma 4** now also accepts `--kv q8_0`: its sliding-window layers (head width 256, 16 KV heads in the
+  31B model) and full layers (head width 512, 4 KV heads) use the same Q8_0 store, attention and state paths.
+  Both head widths must be multiples of 32. The measurements in this document are from the `qwen35moe` files.
 - ROCm/HIP: the same kernels, measured below on an AMD card (it was rejected on HIP until that was done).
 - The default path stays byte-identical to the last release.
 
@@ -144,7 +145,8 @@ Full transcript in the T8.5 report.
 - `CMakeLists.txt` — the `poly_kv_q8_test` target and its `add_test`.
 - `strata-tiel.json`, `strata-ornith.json`, `strata-occamy.json` — the three run configs now carry
   `--kv q8_0` and `--vram-reserve-mib 512`.
-- `gemma4.hpp` / `gemma4.cpp` — untouched.
+- `gemma4.hpp` / `gemma4.cpp` — the same Q8_0 cache support for Gemma 4's per-layer sliding/full caches,
+  including sequence state save/load and the draft model's reads.
 
 ## Builds
 
