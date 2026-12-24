@@ -1503,7 +1503,11 @@ class StrataEngine:
         now = time.monotonic()
         freed = []
         for b, busy in enumerate(self.slot_busy):
-            if busy and b not in self.slot_claims and b not in self.slot_releasing:
+            # A slot with a live request is not an orphan even if its claim was lost: freeing it lets a waiting
+            # request take a slot the engine still decodes in, and BGEN is refused while the user's request keeps
+            # writing.  The request frees it normally when it ends (or is released at its BDONE).
+            if (busy and b not in self.slot_claims and b not in self.slot_releasing
+                    and self.slot_live[b] is None):
                 first = self._orphan_seen.setdefault(b, now)
                 if now - first >= self.ORPHAN_SLOT_S:
                     self.slot_busy[b] = False
@@ -1752,6 +1756,7 @@ class StrataEngine:
                     while not self.slot_q[slot].empty():
                         self.slot_q[slot].get_nowait()
                     head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
+                    prev_live, prev_held = self.slot_live[slot], self.slot_held[slot]
                     live = {"slot": slot, "state": "reading", "prompt_tokens": len(prompt), "generated": 0,
                             "started": time.time(), "first_token": None}
                     self.slot_live[slot] = live
@@ -1786,12 +1791,19 @@ class StrataEngine:
                             raise
                         refused += 1
                         print(f"[strata] parallel: the engine refused slot {slot} ({e}); trying another slot "
-                              f"({refused}/{self.BGEN_REFUSALS_MAX}) (issue #1994)", flush=True)
+                              f"({refused}/{self.BGEN_REFUSALS_MAX}) (issue #1994); server: busy="
+                              f"{[b for b, v in enumerate(self.slot_busy) if v]} claims={sorted(self.slot_claims)} "
+                              f"releasing={sorted(self.slot_releasing)} "
+                              f"live={[b for b, v in enumerate(self.slot_live) if v]}", flush=True)
                         if refused > self.BGEN_REFUSALS_MAX:
                             raise GpuBusy("the engine's batch slots are not free right now; try again in a moment",
                                       retry_after=5) from e
-                        self.slot_live[slot] = None
-                        self.slot_held[slot] = []
+                        if prev_live is not None:
+                            self.slot_live[slot] = prev_live
+                            self.slot_held[slot] = prev_held
+                        else:
+                            self.slot_live[slot] = None
+                            self.slot_held[slot] = []
                         phase = "none"
                         self._ctl_erred = False
                         self._park_slot(slot)
@@ -1935,7 +1947,7 @@ class StrataEngine:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
-        free = [b for b in self.slot_order if not self.slot_busy[b]]
+        free = [b for b in self.slot_order if not self.slot_busy[b] and self.slot_live[b] is None]
         if not free:
             return None
         gs = getattr(self, "slot_gs", 0)

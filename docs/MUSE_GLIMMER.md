@@ -135,9 +135,9 @@ correctness is unchanged.  The drafter needs one card.
 
 With `--batch N` on one card the batch slots get speculative decoding too (like the Strata engine's
 `--batch-mtp`): every sequence has its own DFlash rings, copied with the conversation when a slot is admitted or
-handed back, and each active slot is fed one DFlash block per window.  A window carries the slot's current token and
-up to as many guesses as fit beside the other active slots in `--window` rows (at most the DFlash block window; with
-two slots and the default window, four rows each: the token and three guesses).  The target verifies all rows in one
+handed back, and each active slot is fed one DFlash block per window.  A step carries the slot's current token and
+up to as many guesses as fit beside the other active slots in two `--window` rows (at most the DFlash block window;
+with two slots and `--window 8`, eight rows each: the token and seven guesses).  The target verifies all rows in one
 `step`, each slot keeps the accepted prefix and emits the verified token after it, and the rejected rows are simply
 written over by the next window.  The draft rings take about 40 MiB of VRAM per sequence (five layers of 2,048-row
 K/V fp16 rings) plus the block's weights; the output tokens are the same as without guesses, as in the solo path.

@@ -778,7 +778,7 @@ int serve(Session& ss) {
     std::printf("READY %d stop\n", engine.max_context());
     if (engine.draft_batch() && !slots.empty())
         std::fprintf(stderr, "strata-poly: batch slots use DFlash-2 speculation (up to %d rows per active slot, "
-                             "within %d-row windows)\n", engine.block_window(), engine.max_window());
+                             "within %d-row steps)\n", engine.block_window(), engine.max_step_rows());
     std::fflush(stdout);
 
     static Lines lines;   // its thread may still be in a read when this function returns

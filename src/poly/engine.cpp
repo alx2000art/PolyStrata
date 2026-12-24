@@ -2975,6 +2975,9 @@ void Engine::alloc() {
     if (!mmq_ && n_moe_ == 0 && rows_ >= kStageRows) {
         mmq_ = std::make_unique<Mmq>();
         mqx_ = dmalloc(Mmq::q8_bytes(rows_, q_max), "scratch");
+        // A speculative batch step carries two DFlash windows (16 rows at --window 8): tensor-core MMQ reads
+        // the dense weights once for them, where two native_mmvq passes of eight would read them twice.
+        mmq_rows_ = 16;
     }
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
